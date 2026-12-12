@@ -33,13 +33,13 @@
 #include "hw/xbox/hle/vk/back_int.h"
 #include "hw/xbox/hle/vk/compat.h"
 #include "hw/xbox/hle/vk/display.h"
+#include "hw/xbox/hle/vk/quirks.h"
 #include "hw/xbox/hle/vk/swapchain.h"
 
 #include <android/native_window.h>
 
 #define T (g_ps.t)
 #define PS_FRAMES 3             /* the presenter's submits in flight */
-#define PS_IMAGES 8             /* swapchain images at most */
 #define PS_RAMP 1024            /* a frame's share of the ramp buffer (768 used) */
 
 enum { P_BILINEAR, P_AREA, P_SGSR, P_FXAA, P_COUNT };
@@ -79,8 +79,9 @@ static struct {
     VkExtent2D ext, wsize;      /* the images' (the panel's orientation), the window's */
     float rot[4];               /* the window's clip space into the images' (k_vs) */
     uint32_t nimg, idx;
-    VkImage img[PS_IMAGES];
-    VkImageView view[PS_IMAGES];
+    VkImage *img;               /* nimg each */
+    VkImageView *view;
+    VkSemaphore *drawn;         /* its pass done: what its present waits for */
     bool stale;                 /* out of date: made again at the next begin */
     bool follows;               /* its transform is the panel's: SUBOPTIMAL means it turned */
     /* the frame shown */
@@ -465,9 +466,7 @@ static void idle(void)
     if (hle_vk_lost()) {
         return;                         /* nothing runs on it any more */
     }
-    VkSemaphoreWaitInfo wi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
-                               .pSemaphores = &g_ps.tl, .pValues = &g_ps.submitted };
-    VkResult r = T.vkWaitSemaphores(g_hvk.dev, &wi, 2000000000ull);
+    VkResult r = hle_tl_sem_wait(&T, g_ps.tl, g_ps.submitted, 2000000000ull);
     if (r != VK_TIMEOUT) {
         hle_vk_check(r, "vkWaitSemaphores (present)");
     }
@@ -481,7 +480,14 @@ static void drop_images(void)
 {
     for (uint32_t i = 0; i < g_ps.nimg; i++) {
         T.vkDestroyImageView(g_hvk.dev, g_ps.view[i], NULL);
+        T.vkDestroySemaphore(g_hvk.dev, g_ps.drawn[i], NULL);
     }
+    g_free(g_ps.img);
+    g_free(g_ps.view);
+    g_free(g_ps.drawn);
+    g_ps.img = NULL;
+    g_ps.view = NULL;
+    g_ps.drawn = NULL;
     g_ps.nimg = 0;
 }
 
@@ -529,11 +535,12 @@ static bool make_swapchain(uint32_t w, uint32_t h)
             }
         }
     }
+    /* Android may make more images than asked for (10 for 6 on a Dimensity
+     * 8300), so the arrays are sized from what the swapchain reports. */
     uint32_t n = MAX(caps.minImageCount, 3u);
     if (caps.maxImageCount) {
         n = MIN(n, caps.maxImageCount);
     }
-    n = MIN(n, (uint32_t)PS_IMAGES);
     /* Pre-rotated: the images in the panel's own orientation (its transform
      * now), the picture turned into them as it's drawn. An image in the
      * window's orientation the compositor turns itself, with the GPU at every
@@ -587,14 +594,30 @@ static bool make_swapchain(uint32_t w, uint32_t h)
         hle_log("hakuX-hle-back", "present: vkCreateSwapchainKHR %ux%u: %d", w, h, r);
         return false;
     }
-    uint32_t ni = PS_IMAGES;
-    T.vkGetSwapchainImagesKHR(g_hvk.dev, sc, &ni, g_ps.img);
+    uint32_t ni = 0;
+    VkResult ri = T.vkGetSwapchainImagesKHR(g_hvk.dev, sc, &ni, NULL);
+    VkImage *imgs = ri == VK_SUCCESS && ni ? g_new0(VkImage, ni) : NULL;
+    if (imgs) {
+        ri = T.vkGetSwapchainImagesKHR(g_hvk.dev, sc, &ni, imgs);
+    }
+    if (!imgs || ri != VK_SUCCESS) {
+        hle_log("hakuX-hle-back", "present: the swapchain's %u images: %d", ni, ri);
+        g_free(imgs);
+        T.vkDestroySwapchainKHR(g_hvk.dev, sc, NULL);
+        g_ps.sc = VK_NULL_HANDLE;
+        return false;
+    }
+    g_ps.img = imgs;
+    g_ps.view = g_new0(VkImageView, ni);
+    g_ps.drawn = g_new0(VkSemaphore, ni);
     for (uint32_t i = 0; i < ni; i++) {
         VkImageViewCreateInfo vci = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g_ps.img[i],
             .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt.format,
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
         T.vkCreateImageView(g_hvk.dev, &vci, NULL, &g_ps.view[i]);
+        const VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        T.vkCreateSemaphore(g_hvk.dev, &sci, NULL, &g_ps.drawn[i]);
     }
     g_ps.nimg = ni;
     g_ps.ext = (VkExtent2D){ w, h };
@@ -618,16 +641,15 @@ static bool make_swapchain(uint32_t w, uint32_t h)
 
 static bool wait_value(uint64_t v)
 {
-    VkSemaphoreWaitInfo wi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
-                               .pSemaphores = &g_ps.tl, .pValues = &v };
-    const VkResult r = T.vkWaitSemaphores(g_hvk.dev, &wi, 1000000000ull);
+    const VkResult r = hle_tl_sem_wait(&T, g_ps.tl, v, 1000000000ull);
     if (r == VK_ERROR_DEVICE_LOST) {
         hle_vk_lose(r, "vkWaitSemaphores (present)");
     }
     return r == VK_SUCCESS;
 }
 
-static int64_t g_submit_ns, g_present_ns;  /* the presenter's calls (statistics) */
+/* the presenter's calls and waits (statistics) */
+static int64_t g_submit_ns, g_present_ns, g_wait_ns, g_acquire_ns;
 
 static void lose_window(void)
 {
@@ -688,11 +710,15 @@ bool hle_present_begin(struct ANativeWindow *win, uint32_t *w, uint32_t *h)
         return false;
     }
     PsFrame *f = &g_ps.fr[g_ps.cur];
+    const int64_t tw0 = hle_now_ns();
     if (!wait_value(f->value)) {
         return false;
     }
+    const int64_t ta0 = hle_now_ns();
+    g_wait_ns += ta0 - tw0;
     VkResult r = T.vkAcquireNextImageKHR(g_hvk.dev, g_ps.sc, 100000000ull, f->acquired, VK_NULL_HANDLE,
                                          &g_ps.idx);
+    g_acquire_ns += hle_now_ns() - ta0;
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         g_ps.stale = true;
         return false;
@@ -706,6 +732,11 @@ bool hle_present_begin(struct ANativeWindow *win, uint32_t *w, uint32_t *h)
             hle_vk_check(r, "vkAcquireNextImageKHR");
         }
         return false;                   /* timed out: the next refresh tries again */
+    }
+    if (g_ps.idx >= g_ps.nimg) {
+        hle_log("hakuX-hle-back", "present: acquired image %u of %u", g_ps.idx, g_ps.nimg);
+        g_ps.stale = true;
+        return false;
     }
     if (r == VK_SUBOPTIMAL_KHR && g_ps.follows) {
         g_ps.stale = true;              /* the panel turned: this image, then another swapchain */
@@ -942,23 +973,34 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, u
             VK_PIPELINE_STAGE_2_NONE, 0);
     T.vkEndCommandBuffer(cb);
 
-    /* The image is presented once it's drawn, with nothing left to wait
-     * for. Presenting with a semaphore to wait on made Android's present ask
-     * Qualcomm's driver for a fence over it, which waited (3-6 ms a refresh:
-     * our pass behind the game's frames on the one queue) with the queue's
-     * lock held, the render thread's submits waiting on it; Halo 2 lost 2%
-     * of its frames to GL's presenter. The wait is ours now, unlocked. */
+    /* The present waits for the pass on the GPU: Turnip's hands the
+     * compositor a fence over it (Mesa's vk_android.c: a submit and a sync
+     * file), and the window's thread goes on to the next refresh. Waiting
+     * for the pass here, behind the game's frames on the one queue, held
+     * the thread past refreshes whenever the GPU was busy, and the next
+     * front frame was replaced before it was picked up ("UI missed").
+     * HLE_QUIRK_PRESENT_CPU_WAIT: the image is presented once it's drawn,
+     * with nothing left to wait for. Presenting with a semaphore to wait on
+     * made Android's present ask Qualcomm's driver for a fence over it,
+     * which waited (3-6 ms a refresh) with the queue's lock held, the render
+     * thread's submits waiting on it; Halo 2 lost 2% of its frames to GL's
+     * presenter. The wait is ours there, unlocked. */
+    const bool cpu_wait = hle_quirk(HLE_QUIRK_PRESENT_CPU_WAIT);
     const uint64_t value = g_ps.submitted + 1;
     VkSemaphoreSubmitInfo wait = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = f->acquired,
                                    .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT };
-    VkSemaphoreSubmitInfo sig = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_ps.tl,
-                                  .value = value, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };
+    VkSemaphoreSubmitInfo sig[2] = {
+        { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_ps.tl, .value = value,
+          .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT },
+        { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_ps.drawn[g_ps.idx],
+          .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT } };
     VkCommandBufferSubmitInfo cbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb };
     VkSubmitInfo2 si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1,
                          .pWaitSemaphoreInfos = &wait, .commandBufferInfoCount = 1,
-                         .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = 1,
-                         .pSignalSemaphoreInfos = &sig };
-    VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1,
+                         .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = cpu_wait ? 1 : 2,
+                         .pSignalSemaphoreInfos = sig };
+    VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = cpu_wait ? 0 : 1,
+                            .pWaitSemaphores = &g_ps.drawn[g_ps.idx], .swapchainCount = 1,
                             .pSwapchains = &g_ps.sc, .pImageIndices = &g_ps.idx };
     hle_vk_queue_lock();
     const int64_t ts0 = hle_now_ns();
@@ -977,7 +1019,11 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, u
     }
     VkResult pr = r;
     if (r == VK_SUCCESS) {
-        wait_value(value);              /* (timed out: presented all the same, or the image stays ours) */
+        if (cpu_wait) {
+            const int64_t tw0 = hle_now_ns();
+            wait_value(value);          /* (timed out: presented all the same, or the image stays ours) */
+            g_wait_ns += hle_now_ns() - tw0;
+        }
         hle_vk_queue_lock();
         const int64_t tp0 = hle_now_ns();
         pr = T.vkQueuePresentKHR(g_hvk.queue, &pi);
@@ -1003,9 +1049,12 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, u
     } else if (now - s_t0 >= 10000000000ll) {
         const double s = (now - s_t0) / 1e9;
         hle_log("hakuX-hle-back", "present: the queue's lock waited for %.1f ms/s; the presenter's submits "
-                "held it %.1f ms/s, its presents %.1f", hle_vk_queue_wait_ns() / 1e6 / s, g_submit_ns / 1e6 / s,
-                g_present_ns / 1e6 / s);
-        g_submit_ns = g_present_ns = 0;
+                "held it %.1f ms/s, its presents %.1f; it waited %.1f ms/s for its passes (%s), %.1f for images",
+                hle_vk_queue_wait_ns() / 1e6 / s, g_submit_ns / 1e6 / s, g_present_ns / 1e6 / s,
+                g_wait_ns / 1e6 / s,
+                hle_quirk(HLE_QUIRK_PRESENT_CPU_WAIT) ? "each before its present" : "the present waits on the GPU",
+                g_acquire_ns / 1e6 / s);
+        g_submit_ns = g_present_ns = g_wait_ns = g_acquire_ns = 0;
         s_t0 = now;
     }
 }

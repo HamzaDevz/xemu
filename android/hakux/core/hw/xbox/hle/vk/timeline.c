@@ -9,6 +9,12 @@
 #include "hw/xbox/hle/mem/guestmem.h"
 #include "hw/xbox/hle/vk/back_int.h"
 #include "hw/xbox/hle/vk/guest_ram.h"
+#include "hw/xbox/hle/vk/quirks.h"
+
+#ifdef __ANDROID__
+#include "hw/xbox/hle/prop.h"
+#endif
+#include <time.h>
 
 #define T (g_hvk.t)
 
@@ -18,6 +24,11 @@ static struct {
     HleThread thread;
     HleEvent ev;
     void (*on_complete)(uint64_t);
+    int64_t busy_since;                 /* the first submit after the GPU ran out of our work */
+    uint32_t gap;                       /* a gap asked for (hle_tl_gap) */
+    int64_t gap_hold_ns;                /* how long a gap leaves the GPU idle */
+    uint32_t gaps;                      /* served since gaps_log */
+    int64_t gaps_log;
 } g_tl;
 
 /* Readbacks waiting to land in guest memory (hle_tl_land): each lands once
@@ -118,6 +129,45 @@ static void publish(uint64_t v)
     }
 }
 
+/* A wait that failed loses the device; the log has what it waited for and
+ * where the timeline stood (the loss's message names the call alone) */
+static void wait_failed(VkResult r, const char *what, uint64_t value)
+{
+    hle_log("hakuX-hle-back", "%s failed for %llu: submitted %llu, completed %llu", what,
+            (unsigned long long)value, (unsigned long long)hle_atomic_read(&g_tl.submitted),
+            (unsigned long long)hle_atomic_read(&g_tl.completed));
+    hle_vk_lose(r, what);
+}
+
+/* The poll's half-millisecond steps cost the waiter at most that in latency;
+ * the GPU work it waits for is milliseconds. */
+VkResult hle_tl_sem_wait(const struct VolkDeviceTable *t, VkSemaphore sem, uint64_t value,
+                         uint64_t timeout_ns)
+{
+    if (likely(!hle_quirk(HLE_QUIRK_NO_SEM_WAIT))) {
+        VkSemaphoreWaitInfo wi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                                   .semaphoreCount = 1, .pSemaphores = &sem,
+                                   .pValues = &value };
+        return t->vkWaitSemaphores(g_hvk.dev, &wi, timeout_ns);
+    }
+    const int64_t end = hle_now_ns() + (int64_t)timeout_ns;
+    const struct timespec nap = { 0, 500 * 1000 };
+    for (;;) {
+        uint64_t v = 0;
+        VkResult r = t->vkGetSemaphoreCounterValue(g_hvk.dev, sem, &v);
+        if (r != VK_SUCCESS) {
+            return r;
+        }
+        if (v >= value) {
+            return VK_SUCCESS;
+        }
+        if (hle_now_ns() >= end) {
+            return VK_TIMEOUT;
+        }
+        nanosleep(&nap, NULL);
+    }
+}
+
 static void *watch_thread(void *opaque)
 {
     uint64_t done = 0;
@@ -128,10 +178,7 @@ static void *watch_thread(void *opaque)
             continue;
         }
         uint64_t want = done + 1;
-        VkSemaphoreWaitInfo wi = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            .semaphoreCount = 1, .pSemaphores = &g_tl.sem, .pValues = &want };
-        VkResult r = T.vkWaitSemaphores(g_hvk.dev, &wi, 100 * 1000 * 1000ull);
+        VkResult r = hle_tl_sem_wait(&T, g_tl.sem, want, 100 * 1000 * 1000ull);
         if (r == VK_TIMEOUT) {
             if (++g_tl.timeouts % 10 == 0) {
                 hle_log("hakuX-hle-back", "GPU has not reached %llu for %llu s",
@@ -141,7 +188,7 @@ static void *watch_thread(void *opaque)
             continue;
         }
         if (r != VK_SUCCESS) {
-            hle_vk_lose(r, "vkWaitSemaphores (timeline)");
+            wait_failed(r, "vkWaitSemaphores (timeline)", want);
             return NULL;
         }
         uint64_t v = 0;
@@ -166,6 +213,13 @@ int hle_tl_init(void (*on_complete)(uint64_t))
         return -1;
     }
     g_tl.on_complete = on_complete;
+    g_tl.gap_hold_ns = 4000000;
+#ifdef __ANDROID__
+    char v[PROP_VALUE_MAX] = "";
+    if (__system_property_get("debug.hakux.gaphold", v) > 0 && atoi(v) >= 0) {
+        g_tl.gap_hold_ns = (int64_t)atoi(v) * 1000;  /* microseconds (the A/B) */
+    }
+#endif
     hle_mutex_init(&g_land.lock);
     hle_event_init(&g_tl.ev, false);
     hle_thread_create(&g_tl.thread, "hle.timeline", watch_thread, NULL,
@@ -180,8 +234,56 @@ VkSemaphore hle_tl_sem(void)
 
 void hle_tl_signaled(uint64_t value)
 {
+    if (hle_atomic_read(&g_tl.completed) >= hle_atomic_read(&g_tl.submitted)) {
+        hle_atomic_set(&g_tl.busy_since, hle_now_ns());     /* idle up to here: a new busy span */
+    }
     hle_atomic_set(&g_tl.submitted, value);
     hle_event_set(&g_tl.ev);
+}
+
+/* How long the GPU has been on our work without running out of it (0: it's
+ * out now). A GPU queue below ours (the app's window: our kgsl contexts are
+ * at priority 7, native/app/vkdriver.c) only runs when it does. */
+int64_t hle_tl_busy_ns(void)
+{
+    if (!g_tl.sem || hle_atomic_read(&g_tl.completed) >= hle_atomic_read(&g_tl.submitted)) {
+        return 0;
+    }
+    return hle_now_ns() - hle_atomic_read(&g_tl.busy_since);
+}
+
+/* A moment of idle GPU asked for: the app's window has a frame waiting on the
+ * GPU queue below ours, and the compositor shows the game's frames behind it
+ * (a process's frames in order), so the picture would hold until our work ran
+ * out (NativeCoreActivity's OverlayPacer). Served before the next submit. */
+void hle_tl_gap(void)
+{
+    hle_atomic_set(&g_tl.gap, 1);
+}
+
+/* The render thread, before a submit: a gap asked for is everything
+ * submitted finished, then the GPU left idle gap_hold_ns
+ * (debug.hakux.gaphold, microseconds; 4000 by default: with 1000 a window
+ * frame still waited, the picture held 0.7 s, PGR2 at 3x on an Adreno 650). */
+void hle_tl_gap_serve(void)
+{
+    if (likely(!hle_atomic_read(&g_tl.gap))) {
+        return;
+    }
+    hle_atomic_set(&g_tl.gap, 0);
+    hle_tl_wait(hle_atomic_read(&g_tl.submitted));
+    if (g_tl.gap_hold_ns > 0) {
+        struct timespec ts = { g_tl.gap_hold_ns / 1000000000, g_tl.gap_hold_ns % 1000000000 };
+        nanosleep(&ts, NULL);
+    }
+    g_tl.gaps++;
+    const int64_t now = hle_now_ns();
+    if (now - g_tl.gaps_log >= 10000000000ll) {
+        hle_log("hakuX-hle-back", "gpu gaps for the app's window: %u since the last (%lld us each)",
+                g_tl.gaps, (long long)(g_tl.gap_hold_ns / 1000));
+        g_tl.gaps = 0;
+        g_tl.gaps_log = now;
+    }
 }
 
 uint64_t hle_tl_completed(void)
@@ -210,12 +312,9 @@ void hle_tl_wait(uint64_t value)
     }
     uint32_t pa = hle_hitch_enter(HLE_ACT_GPU);
     while (hle_tl_completed() < value) {
-        VkSemaphoreWaitInfo wi = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            .semaphoreCount = 1, .pSemaphores = &g_tl.sem, .pValues = &value };
-        const VkResult r = T.vkWaitSemaphores(g_hvk.dev, &wi, 100 * 1000 * 1000ull);
+        const VkResult r = hle_tl_sem_wait(&T, g_tl.sem, value, 100 * 1000 * 1000ull);
         if (r != VK_SUCCESS && r != VK_TIMEOUT) {
-            hle_vk_lose(r, "vkWaitSemaphores");    /* completed: all (hle_tl_lose) */
+            wait_failed(r, "vkWaitSemaphores", value);  /* completed: all (hle_tl_lose) */
         }
         uint64_t v = 0;
         T.vkGetSemaphoreCounterValue(g_hvk.dev, g_tl.sem, &v);

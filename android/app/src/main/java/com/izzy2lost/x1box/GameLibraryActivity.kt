@@ -32,6 +32,7 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.LinearSnapHelper
 import androidx.recyclerview.widget.RecyclerView
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import coil.dispose
 import coil.load
 import com.google.android.material.button.MaterialButton
@@ -55,6 +56,10 @@ import java.util.concurrent.Executors
 class GameLibraryActivity : AppCompatActivity() {
   companion object {
     const val EXTRA_RESTART_LAST_GAME = "com.izzy2lost.x1box.extra.RESTART_LAST_GAME"
+    /** A disc URI the hakuX core couldn't run: start it in xemu (the user chose to). */
+    const val EXTRA_RETRY_IN_XEMU = "com.izzy2lost.x1box.extra.RETRY_IN_XEMU"
+    /** With EXTRA_RETRY_IN_XEMU: the game's library path, to set it to xemu from now on. */
+    const val EXTRA_RETRY_GAME_PATH = "com.izzy2lost.x1box.extra.RETRY_GAME_PATH"
     private const val COVER_FOCUS_SCALE = 1.06f
     private const val COVER_FOCUS_ANIM_MS = 120L
     /* Below this many games a looping carousel shows the same cover twice. */
@@ -84,6 +89,8 @@ class GameLibraryActivity : AppCompatActivity() {
     XISO,
     REGULAR_ISO,
     UNKNOWN_ISO,
+    /* A MAME CHD: both cores read the image inside (x1box_chd.c) */
+    CHD,
   }
 
   private enum class LibraryViewMode {
@@ -125,9 +132,9 @@ class GameLibraryActivity : AppCompatActivity() {
   )
 
   private val prefs by lazy { getSharedPreferences("x1box_prefs", MODE_PRIVATE) }
-  // "bin" is the Sega Chihiro netboot image; it only boots with the
-  // machine set to 128 MB (Chihiro mode) in Settings.
-  private val gameExts = setOf("iso", "xiso", "cso", "cci", "bin")
+  // "bin" is the Sega Chihiro netboot image: unpacked on first launch and
+  // started as a Chihiro (launchGame).
+  private val gameExts = setOf("iso", "xiso", "cso", "cci", "bin", "chd")
   private val titleStopWords = setOf("the", "a", "an", "and", "of", "for", "in", "on", "to")
   private val coverRepoBaseUrl = "https://raw.githubusercontent.com/izzy2lost/X1_Covers/main/"
   private val boxArtCache = ConcurrentHashMap<String, String>()
@@ -231,6 +238,59 @@ class GameLibraryActivity : AppCompatActivity() {
 
   private var exitDialog: androidx.appcompat.app.AlertDialog? = null
 
+  /* A Chihiro game for the xemu core, waiting on the files it still needs
+   * (ChihiroFiles): each picked in turn, then the game starts. */
+  private var pendingChihiroLaunch: (() -> Unit)? = null
+  private val pickChihiroFile =
+    registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      val launch = pendingChihiroLaunch ?: return@registerForActivityResult
+      if (uri == null) {
+        pendingChihiroLaunch = null
+        return@registerForActivityResult
+      }
+      val bios = ChihiroFiles.installedBios(this) == null
+      val ok = if (bios) ChihiroFiles.installBios(this, uri) else ChihiroFiles.installMbRom(this, uri)
+      if (!ok) {
+        pendingChihiroLaunch = null
+        Toast.makeText(
+          this,
+          if (bios) R.string.settings_chihiro_bios_invalid else R.string.settings_chihiro_mbrom_invalid,
+          Toast.LENGTH_LONG,
+        ).show()
+        return@registerForActivityResult
+      }
+      pickNextChihiroFile(launch)
+    }
+
+  /** Starts [launch] once the xemu core has the Chihiro files, asking for the missing ones first. */
+  private fun withChihiroFiles(launch: () -> Unit) {
+    val missing = ChihiroFiles.missingForXemu(this)
+    if (missing.isEmpty()) {
+      launch()
+      return
+    }
+    MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(R.string.chihiro_missing_title)
+      .setMessage(getString(R.string.chihiro_missing_message, missing.joinToString("\n") { getString(it) }))
+      .setPositiveButton(R.string.chihiro_missing_add) { _, _ -> pickNextChihiroFile(launch) }
+      .setNegativeButton(android.R.string.cancel, null)
+      .show()
+  }
+
+  private fun pickNextChihiroFile(launch: () -> Unit) {
+    val missing = ChihiroFiles.missingForXemu(this)
+    if (missing.isEmpty()) {
+      pendingChihiroLaunch = null
+      launch()
+      return
+    }
+    pendingChihiroLaunch = launch
+    val bios = missing.first() == R.string.chihiro_missing_bios
+    Toast.makeText(this, if (bios) R.string.chihiro_pick_bios else R.string.chihiro_pick_mbrom, Toast.LENGTH_SHORT)
+      .show()
+    pickChihiroFile.launch(arrayOf("application/octet-stream", "*/*"))
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     OrientationLocker(this).enable()
@@ -239,7 +299,8 @@ class GameLibraryActivity : AppCompatActivity() {
     EdgeToEdgeHelper.applySystemBarPadding(findViewById(R.id.library_scroll))
     registerExitConfirmation()
 
-    if (tryRestartLastGameFromIntent()) {
+    // a recreated library (rotation) must not start the retry again
+    if (tryRestartLastGameFromIntent() || (savedInstanceState == null && tryRetryInXemuFromIntent())) {
       return
     }
 
@@ -286,6 +347,8 @@ class GameLibraryActivity : AppCompatActivity() {
     findViewById<View>(R.id.btn_library_saves).setOnClickListener {
       startActivity(Intent(this, SaveManagerActivity::class.java))
     }
+    findViewById<View>(R.id.btn_library_refresh).setOnClickListener { refreshLibrary() }
+    findViewById<SwipeRefreshLayout>(R.id.library_refresh).setOnRefreshListener { refreshLibrary() }
     btnSnapshots.setOnClickListener {
       showSnapshotStartupPicker()
     }
@@ -316,6 +379,17 @@ class GameLibraryActivity : AppCompatActivity() {
       HakuxHddSync.async({ HakuxHddSync.importAfterRun(this) }) {}
     }
     OrientationLocker(this).enable()
+    // the games folder changed in Settings (its Files section)
+    if (prefs.getString("gamesFolderUri", null) != gamesFolderUri?.toString()) {
+      refreshLibrary()
+    }
+  }
+
+  /** The games folder read again: games added or removed, a folder changed in Settings. */
+  private fun refreshLibrary() {
+    gamesFolderUri = prefs.getString("gamesFolderUri", null)?.let(Uri::parse)
+    boxArtMisses.clear()
+    loadGames()
   }
 
   override fun onDestroy() {
@@ -381,11 +455,56 @@ class GameLibraryActivity : AppCompatActivity() {
     return true
   }
 
+  /**
+   * "Try in xemu" from a hakuX error (HakuxCoreActivity.showFatal): the same disc in
+   * xemu, with the overrides of the launch that failed, which are still in prefs. The
+   * game's own core setting changes only when the user ticked "always".
+   */
+  private fun tryRetryInXemuFromIntent(): Boolean {
+    val disc = intent.getStringExtra(EXTRA_RETRY_IN_XEMU)?.let(Uri::parse) ?: return false
+    val gamePath = intent.getStringExtra(EXTRA_RETRY_GAME_PATH)
+
+    if (gamePath != null) {
+      val overrides = PerGameSettingsManager.loadOverrides(this, gamePath) +
+        (HakuxLaunch.PREF_CORE to HakuxLaunch.CORE_XEMU)
+      PerGameSettingsManager.saveOverrides(this, gamePath, overrides)
+    }
+    if (!HakuxLaunch.xemuFilesReady(this)) {
+      Toast.makeText(this, R.string.xemu_files_required, Toast.LENGTH_LONG).show()
+      startActivity(
+        Intent(this, SetupWizardActivity::class.java)
+          .putExtra(SetupWizardActivity.EXTRA_REQUIRE_XEMU_FILES, true)
+      )
+      return false
+    }
+
+    val editor = prefs.edit()
+      .putString(PerGameSettingsManager.runtimeKey(HakuxLaunch.PREF_CORE), HakuxLaunch.CORE_XEMU)
+      .putBoolean("skip_game_picker", false)
+    if (disc.scheme == "file") {
+      editor.putString("dvdPath", disc.path).remove("dvdUri")
+    } else {
+      editor.putString("dvdUri", disc.toString()).remove("dvdPath")
+    }
+    editor.commit()
+    launchXemu()
+    return true
+  }
+
   private fun launchMainActivityForRestart() {
     EmulationProcessHandoff.launch(this, Intent(this, MainActivity::class.java))
   }
 
   private fun launchDashboard() {
+    // The hakuX core boots the dashboard imported into its own hard disk (Settings).
+    if (HakuxLaunch.globalCore(prefs) == HakuxLaunch.CORE_HAKUX) {
+      if (HakuxLaunch.hakuxDashboard(this).isFile) {
+        HakuxLaunch.launchDashboard(this)
+      } else {
+        Toast.makeText(this, getString(R.string.library_hakux_dashboard_missing), Toast.LENGTH_LONG).show()
+      }
+      return
+    }
     if (!hasAccessibleCoreFiles()) {
       Toast.makeText(this, getString(R.string.library_boot_dashboard_failed), Toast.LENGTH_LONG).show()
       return
@@ -599,7 +718,7 @@ class GameLibraryActivity : AppCompatActivity() {
     // Snapshots belong to the core that made them: xemu's are the whole console,
     // hakuX's its own kernel and GPU, and neither can load the other's. The dialog
     // shows one core's at a time, the selected core's first.
-    var hakux = prefs.getString(HakuxLaunch.PREF_CORE, HakuxLaunch.CORE_XEMU) == HakuxLaunch.CORE_HAKUX
+    var hakux = HakuxLaunch.globalCore(prefs) == HakuxLaunch.CORE_HAKUX
     val pad = (16 * resources.displayMetrics.density).toInt()
     val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
     val header = LinearLayout(this).apply {
@@ -744,7 +863,15 @@ class GameLibraryActivity : AppCompatActivity() {
         if (!ok) {
           Toast.makeText(this, R.string.hakux_sync_failed, Toast.LENGTH_LONG).show()
         }
-        HakuxLaunch.launch(this, dvdUri, statePath)
+        // an unpacked Chihiro game's states are kept by its folder (HakuxCoreActivity.chihiroDir)
+        if (dvdUri.startsWith(HakuxLaunch.CHIHIRO_STATE_KEY)) {
+          val dir = File(dvdUri.removePrefix(HakuxLaunch.CHIHIRO_STATE_KEY))
+          if (!HakuxLaunch.launchChihiro(this, dir, statePath)) {
+            Toast.makeText(this, R.string.hakux_state_load_failed, Toast.LENGTH_SHORT).show()
+          }
+        } else {
+          HakuxLaunch.launch(this, dvdUri, statePath)
+        }
       }
     }
   }
@@ -808,6 +935,9 @@ class GameLibraryActivity : AppCompatActivity() {
     }
     loadingSpinner.visibility = if (loading) View.VISIBLE else View.GONE
     loadingText.visibility = if (loading) View.VISIBLE else View.GONE
+    if (!loading) {
+      findViewById<SwipeRefreshLayout>(R.id.library_refresh).isRefreshing = false
+    }
   }
 
   private fun renderGames() {
@@ -1988,15 +2118,17 @@ class GameLibraryActivity : AppCompatActivity() {
     // Chihiro wants a directory of loose game files rather than a disc image:
     // the emulator scans it to build the mbfs FATX and to read boot.id. A
     // prebuilt mbfs .bin is unpacked into that shape first, once, and reused.
-    if (prefs.getBoolean("setting_chihiro", false) && isFatxImageGame(game)) {
-      prepareChihiroGameFolder(game)
+    // The hakuX core boots one from its own hard disk instead (HakuxLaunch.launchChihiro).
+    val hakux = HakuxLaunch.coreFor(this, game.relativePath) == HakuxLaunch.CORE_HAKUX
+    if (isFatxImageGame(game)) {
+      prepareChihiroGameFolder(game, hakux)
       return
     }
 
     startGame(game, dvdUri = game.uri.toString(), dvdPath = null)
   }
 
-  private fun startGame(game: GameEntry, dvdUri: String?, dvdPath: String?) {
+  private fun startGame(game: GameEntry, dvdUri: String?, dvdPath: String?, chihiroDir: File? = null) {
     // MainActivity runs in :xemu, so the disc selection must be flushed before
     // the other process reads SharedPreferences during startup.
     val launchEditor = prefs.edit()
@@ -2011,12 +2143,14 @@ class GameLibraryActivity : AppCompatActivity() {
       launchEditor.putString("dvdUri", dvdUri).remove("dvdPath")
     }
     launchEditor
+      .putString(HakuxLaunch.PREF_LAST_GAME, game.relativePath)
       .putBoolean("skip_game_picker", false)
       .commit()
 
     // The game's core (its per-game override, else the global choice). The
-    // hakuX core reads its disc from the intent; a local path has no URI to give it.
-    if (dvdUri != null && HakuxLaunch.selectedCore(this) == HakuxLaunch.CORE_HAKUX) {
+    // hakuX core reads its disc from the intent, a local path as a file:// URI.
+    val hakuxDisc = HakuxLaunch.discUri(dvdUri, dvdPath)
+    if (hakuxDisc != null && HakuxLaunch.selectedCore(this) == HakuxLaunch.CORE_HAKUX) {
       // One hard disk for both cores: the image's saves go to the hakuX core's
       // folder first (HakuxHddSync), and come back when it returns.
       HakuxHddSync.async({ HakuxHddSync.exportBeforeRun(this) }) { ok ->
@@ -2024,12 +2158,37 @@ class GameLibraryActivity : AppCompatActivity() {
           if (!ok) {
             Toast.makeText(this, R.string.hakux_sync_failed, Toast.LENGTH_LONG).show()
           }
-          HakuxLaunch.launch(this, dvdUri)
+          if (chihiroDir == null) {
+            HakuxLaunch.launch(this, hakuxDisc)
+          } else if (!HakuxLaunch.launchChihiro(this, chihiroDir)) {
+            Toast.makeText(this, getString(R.string.chihiro_unpack_failed, "no .xbe"), Toast.LENGTH_LONG).show()
+          }
         }
       }
       return
     }
 
+    // Setup lets a hakuX user skip xemu's boot ROM, flash and hard disk; a game
+    // set to xemu sends them back for those first.
+    if (!HakuxLaunch.xemuFilesReady(this)) {
+      Toast.makeText(this, R.string.xemu_files_required, Toast.LENGTH_LONG).show()
+      startActivity(
+        Intent(this, SetupWizardActivity::class.java)
+          .putExtra(SetupWizardActivity.EXTRA_REQUIRE_XEMU_FILES, true)
+      )
+      return
+    }
+
+    // A Chihiro game (its unpacked folder) boots the Chihiro BIOS in xemu.
+    if (dvdPath != null && File(dvdPath, "boot.id").isFile) {
+      withChihiroFiles { launchXemu() }
+      return
+    }
+    launchXemu()
+  }
+
+  /** MainActivity (:xemu) on the disc in prefs, a hakuX run's saves back in the image first. */
+  private fun launchXemu() {
     if (HakuxHddSync.pending(this)) {
       // a hakuX run's saves go back into the image before xemu opens it
       HakuxHddSync.async({ HakuxHddSync.importAfterRun(this) }) {
@@ -2051,11 +2210,14 @@ class GameLibraryActivity : AppCompatActivity() {
     }.getOrNull() == true
   }
 
-  private fun prepareChihiroGameFolder(game: GameEntry) {
-    val dest = ChihiroGameFolder.gameDir(this, gameFileName(game))
+  private fun prepareChihiroGameFolder(game: GameEntry, hakux: Boolean) {
+    val dest = if (hakux) ChihiroGameFolder.hakuxGameDir(this, gameFileName(game))
+               else ChihiroGameFolder.gameDir(this, gameFileName(game))
     val marker = File(dest, ".unpacked")
+    // The hakuX core is told the folder; its disc slot only has to name something.
+    fun start() = startGame(game, dvdUri = null, dvdPath = dest.absolutePath, chihiroDir = dest.takeIf { hakux })
     if (marker.isFile && dest.isDirectory) {
-      startGame(game, dvdUri = null, dvdPath = dest.absolutePath)
+      start()
       return
     }
 
@@ -2089,7 +2251,7 @@ class GameLibraryActivity : AppCompatActivity() {
         result.onSuccess { n ->
           Toast.makeText(this, getString(R.string.chihiro_unpacked, n),
                          Toast.LENGTH_SHORT).show()
-          startGame(game, dvdUri = null, dvdPath = dest.absolutePath)
+          start()
         }.onFailure { e ->
           dest.deleteRecursively()
           Toast.makeText(this, getString(R.string.chihiro_unpack_failed,
@@ -2127,7 +2289,8 @@ class GameLibraryActivity : AppCompatActivity() {
         val sizeBytes = child.length()
         val discImageFormat = resolveDiscImageFormat(child.uri, name, sizeBytes, seenDiscFormatKeys)
         val xbe = if (discImageFormat == DiscImageFormat.XISO ||
-          discImageFormat == DiscImageFormat.REGULAR_ISO
+          discImageFormat == DiscImageFormat.REGULAR_ISO ||
+          discImageFormat == DiscImageFormat.CHD
         ) {
           xbeMetadataCache.get(child.uri, sizeBytes, seenXbeKeys)
         } else {
@@ -2251,6 +2414,9 @@ class GameLibraryActivity : AppCompatActivity() {
     seenKeys: MutableSet<String>,
   ): DiscImageFormat {
     val lower = fileName.lowercase(Locale.ROOT)
+    if (ChdNative.isChdName(lower)) {
+      return DiscImageFormat.CHD
+    }
     if (!isDiscImageFormatDetectable(lower)) {
       return DiscImageFormat.OTHER
     }
@@ -2360,6 +2526,7 @@ class GameLibraryActivity : AppCompatActivity() {
     val lower = fileName.lowercase(Locale.ROOT)
     val rawTitle = when {
       lower.endsWith(".xiso.iso") -> fileName.dropLast(".xiso.iso".length)
+      lower.endsWith(".xiso.chd") -> fileName.dropLast(".xiso.chd".length)
       fileName.contains('.') -> fileName.substringBeforeLast('.')
       else -> fileName
     }

@@ -200,23 +200,55 @@ set(LIBSLIRP_SOURCES
 )
 
 # --- nv2a_vsh_cpu ---
-set(NV2A_VSH_CPU_GIT_REV "1115255708c10c4841b65dcd2223262e7a316598")
+set(NV2A_VSH_CPU_GIT_REV "89315e8eff62605d2a96fe14429ebeac1dacaa8c")
 set(nv2a_vsh_cpu_UNIT_TEST OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
   nv2a_vsh_cpu
-  GIT_REPOSITORY "https://github.com/xemu-project/nv2a_vsh_cpu.git"
+  # abaire's repo: the pinned revision is on its main, while the xemu-project
+  # mirror's branches stop at 1115255 (a plain clone there cannot check it out;
+  # meson's wrap fetches by hash and is fine).
+  GIT_REPOSITORY "https://github.com/abaire/nv2a_vsh_cpu.git"
   GIT_TAG "${NV2A_VSH_CPU_GIT_REV}"
   GIT_SHALLOW FALSE
 )
 FetchContent_MakeAvailable(nv2a_vsh_cpu)
+
+# --- libchdr (MAME CHD disc images: x1box_chd.c) ---
+# The same revision as android/hakux/build-core.sh: both cores read CHDs.
+set(LIBCHDR_GIT_REV "47d794151b2b64f6aba60304e6480f4f5a2bc24b")
+set(WITH_SYSTEM_ZLIB ON CACHE BOOL "" FORCE)
+set(CHDR_WANT_TESTS OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+  libchdr
+  GIT_REPOSITORY "https://github.com/rtissera/libchdr.git"
+  GIT_TAG "${LIBCHDR_GIT_REV}"
+  GIT_SHALLOW FALSE
+)
+FetchContent_GetProperties(libchdr)
+if(NOT libchdr_POPULATED)
+  if(POLICY CMP0169)
+    cmake_policy(PUSH)
+    cmake_policy(SET CMP0169 OLD)
+  endif()
+  FetchContent_Populate(libchdr)
+  if(POLICY CMP0169)
+    cmake_policy(POP)
+  endif()
+  # Only the static library: its shared one would be built and packed too.
+  add_subdirectory("${libchdr_SOURCE_DIR}" "${libchdr_BINARY_DIR}" EXCLUDE_FROM_ALL)
+endif()
 
 if(XEMU_ENABLE_VULKAN)
   # --- adrenotools (custom GPU driver loading on Adreno) ---
   FetchContent_Declare(
     adrenotools
     GIT_REPOSITORY "https://github.com/bylaws/libadrenotools"
-    GIT_TAG "master"
-    GIT_SHALLOW TRUE
+    GIT_TAG "8fae8ce254dfc1344527e05301e43f37dea2df80"
+    GIT_SHALLOW FALSE
+    # the hakuX core's kgsl draw context priority hook (android/hakux/patches):
+    # the hook libraries built here are the ones the app ships for both cores
+    PATCH_COMMAND git reset -q --hard && git clean -fdq && git apply
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../../../hakux/patches/adrenotools-kgsl-context-priority.patch"
   )
   FetchContent_MakeAvailable(adrenotools)
 
@@ -1274,6 +1306,26 @@ target_link_libraries(slirp_static PRIVATE
 )
 add_dependencies(slirp_static glib_ep)
 
+# --- x1net: the hakuX core's internet (slirp behind its Ethernet controller) ---
+add_library(x1net SHARED
+  x1box_nat.c
+  libintl_stub.c
+)
+target_include_directories(x1net PRIVATE
+  "${libslirp_SOURCE_DIR}/src"
+  "${LIBSLIRP_GENERATED_DIR}"
+  "${GLIB_INSTALL_DIR}/include/glib-2.0"
+  "${GLIB_INSTALL_DIR}/lib/glib-2.0/include"
+)
+target_link_libraries(x1net PRIVATE
+  slirp_static
+  iconv_stub
+  glib-2.0
+  log
+)
+target_link_options(x1net PRIVATE "-Wl,--exclude-libs,ALL")
+add_dependencies(x1net glib_ep)
+
 add_library(xemu SHARED
   xemu_android.cpp
   xemu_lan.cpp
@@ -1281,6 +1333,10 @@ add_library(xemu SHARED
   vmstate_if_android.c
   xemu_fatx_import.c
   xemu_hdd_tools_jni.c
+  # the "chd" block driver: CHD disc images in the DVD drive. Here, not in
+  # xemu_core: the linker drops an archive's block drivers nothing calls.
+  block_chd.c
+  x1box_chd.c
 )
 
 target_compile_definitions(xemu PRIVATE ANDROID __ANDROID__ XBOX CONFIG_SDL CONFIG_OPENGL
@@ -1324,6 +1380,14 @@ find_library(glesv3-lib GLESv3)
 find_library(vulkan-lib vulkan)
 find_library(zlib-lib z)
 
+# The game library's reads of CHD images (ChdNative.kt)
+add_library(x1chd SHARED
+  x1box_chd.c
+  x1box_chd_jni.c
+)
+target_link_libraries(x1chd PRIVATE chdr-static)
+target_link_options(x1chd PRIVATE "-Wl,--exclude-libs,ALL")
+
 if(XEMU_XISO_CONVERTER_BUILD_ENABLED)
   add_library(xiso_converter SHARED
     xiso_converter_jni.cpp
@@ -1346,6 +1410,7 @@ endif()
 
 target_link_libraries(xemu PRIVATE
   xemu_core
+  chdr-static
   dsp56300_emu_ffi
   slirp_static
   iconv_stub

@@ -25,7 +25,7 @@ extern "C" {
 
 #define NC_KERNEL_VA     0x80010000u
 #define NC_KERNEL_PA     0x00010000u
-#define NC_KERNEL_SIZE   0x00040000u
+#define NC_KERNEL_SIZE   0x00020000u
 #define NC_KCALL_VECTOR  0x3Fu
 /* In the KPCR's page, past its fields (guest code reads it at fs:): 1 while
  * DPCs are queued (timer.c), for the guest-code KfLowerIrql (kernel.c). */
@@ -67,6 +67,8 @@ typedef uint64_t (*NcKFn)(NcKernel *k, NcFrame *f, const uint32_t *args);
 #define NC_STATUS_INVALID_PARAMETER   0xC000000Du
 #define NC_STATUS_NO_MEMORY           0xC0000017u
 #define NC_STATUS_OBJECT_TYPE_MISMATCH 0xC0000024u
+#define NC_STATUS_OBJECT_NAME_NOT_FOUND 0xC0000034u
+#define NC_STATUS_OBJECT_NAME_EXISTS  0x40000000u
 #define NC_STATUS_INSUFFICIENT_RESOURCES 0xC000009Au
 
 /* Guest object types: the VA of the kernel's type-object data export. */
@@ -74,7 +76,12 @@ enum NcObType { NC_OB_THREAD, NC_OB_EVENT, NC_OB_SEMAPHORE, NC_OB_MUTANT, NC_OB_
                 NC_OB_DEVICE, NC_OB_SYMLINK, NC_OB_DIRECTORY, NC_OB_TYPES };
 
 #define NC_MAX_THREADS 128
-#define NC_MAX_HANDLES 4096
+/* The Xbox kernel's handle table grows as it fills. Super Monkey Ball
+ * Deluxe opens its disc's ~4100 files as it boots, most of them twice, and
+ * keeps them open: at 4096 the rest failed, and a thread it created
+ * suspended got no handle to be resumed by (its title movie never played). */
+#define NC_MAX_HANDLES 16384
+#define NC_HANDLES_V1 4096              /* the table a KERN v1 state holds */
 #define NC_POOL_RANGES 8192
 
 enum NcThreadState { NC_T_FREE, NC_T_READY, NC_T_RUNNING, NC_T_WAITING, NC_T_SUSPENDED,
@@ -127,6 +134,10 @@ typedef struct NcThread {
     uint32_t id;
     int priority;
     uint32_t stack_base, stack_limit;
+    /* Under the FX save area at the stack's top (ps.c thread_create): the
+     * TIB's StackBase (fs:[4], the TLS's top), and where the thread's frames
+     * begin. 0 in a state saved before the save area: the stack's top. */
+    uint32_t tib_base, frame_top;
     uint32_t exception_list; /* NT_TIB.ExceptionList while not running */
     NcWait wait;             /* while NC_T_WAITING */
     unsigned suspend;        /* suspend count: runnable only at 0 */
@@ -146,6 +157,12 @@ typedef struct NcThread {
     unsigned nseh;
     bool fresh;              /* ctx was just set up (an ISR or DPC entry): the
                                 running frame must not be saved over it */
+    /* The IRQL it waits at (ps.c nc_ps_schedule): a thread that blocks
+     * raised gets it back when it runs again, the CPU meanwhile at
+     * PASSIVE_LEVEL so the DPCs that end its wait run. In savestates from
+     * THRD v3 (a Chihiro's USB driver waits at DISPATCH_LEVEL). */
+    bool has_wait_irql;
+    uint8_t wait_irql;
     /* Scheduling (ps.c): threads of one priority run in the order they
      * became ready (ready_seq, 0: not yet ordered), each for its quantum,
      * which preemption pauses rather than restarts (slice_used_ns). */
@@ -205,7 +222,15 @@ struct NcKernel {
     uint32_t pool_ex, pool_ob, pool_lost;   /* live ExAllocatePool bytes, object bytes,
                                                bytes a full free list dropped */
 
-    NcHandle handles[NC_MAX_HANDLES];
+    /* the handle table, stored as its first NC_HANDLES_V1 slots (handles)
+     * and, since KERN v2, the rest */
+    union {
+        NcHandle handle_table[NC_MAX_HANDLES];
+        struct {
+            NcHandle handles[NC_HANDLES_V1];
+            NcHandle handles_more[NC_MAX_HANDLES - NC_HANDLES_V1];
+        };
+    };
 
     NcThread threads[NC_MAX_THREADS];
     unsigned threads_hi;     /* slots in use are all below this */
@@ -263,6 +288,13 @@ struct NcKernel {
 };
 
 bool nc_kernel_init(NcKernel *k, NcVm *vm);
+/* Before nc_kernel_init: the boot is for a savestate whose process object is
+ * at kprocess (0: none), and the kernel pool's first range goes where the
+ * boot that made it put it, under that object (kernel.c POOL_BASE). */
+void nc_kernel_pool_for(uint32_t kprocess);
+/* The process object's address in a savestate's kernel section (0: none, or
+ * the state can't be read). */
+uint32_t nc_kern_state_kprocess(const char *path);
 
 /* Creates the title's first thread at entry; run it with nc_cpu_run. */
 NcThread *nc_kernel_boot_thread(NcKernel *k, NcCpu *cpu, uint32_t entry, uint32_t stack_size);
@@ -298,6 +330,13 @@ void nc_ob_dereference(NcKernel *k, uint32_t object);
 uint32_t nc_ob_create(NcKernel *k, enum NcObType type, uint32_t body_size);
 uint32_t nc_ob_handle(NcKernel *k, uint32_t object, enum NcObType type);
 uint32_t nc_ob_lookup(NcKernel *k, uint32_t handle, enum NcObType *type);
+/* Named objects (an event, semaphore, mutant or timer created with a name in its
+ * OBJECT_ATTRIBUTES). nc_ob_create_named: the one of that name if there is one
+ * (*status NC_STATUS_OBJECT_NAME_EXISTS, or a type mismatch: 0), else a new one,
+ * named. nc_ob_find_named: the object of that name, or 0. */
+uint32_t nc_ob_create_named(NcKernel *k, enum NcObType type, uint32_t body_size, uint32_t attrs,
+                            uint32_t *status);
+uint32_t nc_ob_find_named(NcKernel *k, const char *name, enum NcObType *type);
 bool nc_ob_close(NcKernel *k, uint32_t handle);
 void nc_ob_register(NcKernel *k);
 
@@ -321,6 +360,17 @@ void nc_ps_stack_free(NcKernel *k, uint32_t base, uint32_t size);
 /* A kernel-owned thread, suspended, with no start context yet. */
 NcThread *nc_ps_kernel_thread(NcKernel *k, uint32_t stack_size, int priority);
 
+/* After a state's load: a page over the stacks of threads from a state saved
+ * before the FX save area (their frames sit nearer the top). */
+void nc_ps_old_stacks(NcKernel *k);
+
+/* Where a thread's frames begin: under its FX save area and TLS (its stack's
+ * top in a state saved before the save area). */
+static inline uint32_t nc_ps_frame_top(const NcThread *t)
+{
+    return t->frame_top ? t->frame_top : t->stack_base;
+}
+
 /* mm.c, ex.c, rtl.c */
 void nc_mm_register(NcKernel *k);
 void nc_mm_note_image(uint32_t base, uint32_t size);
@@ -333,6 +383,11 @@ uint32_t nc_kernel_code_alloc(NcKernel *k, uint32_t len);
  * hardware is pointed at the kernel (DirectSound's GP mailbox wait). */
 struct HleXbeInfo;
 void nc_kernel_title_fixups(NcKernel *k, const struct HleXbeInfo *xbe);
+/* ... and the library code a section holds (XMV's stream wait), at boot and
+ * as XeLoadSection loads one */
+void nc_kernel_section_fixups(NcKernel *k, uint32_t va, uint32_t len, const char *name);
+/* ... and over the sections a savestate's load brought (saved before a fixup) */
+void nc_kernel_loaded_fixups(NcKernel *k);
 
 /* ex.c: the console's video settings, as the dashboard keeps them: the
  * EEPROM's video flags (XC_VIDEO_FLAGS: NC_VIDEO_*) and the AV pack the
@@ -378,6 +433,13 @@ void nc_kernel_title_loaded(NcKernel *k, const struct NcDisc *disc, const struct
  * title's start, and after a state load (the state holds its run's kernel
  * memory). */
 void nc_kernel_set_hd_key(NcKernel *k);
+/* x1box: the keys xemu's console signs with, before the title starts (NULL:
+ * not known): the BIOS's certificate key, from which each title's signature,
+ * LAN and alternate keys come (set with the HD key, nc_kernel_set_hd_key),
+ * and the HD key of xemu's EEPROM, which this console's EEPROM takes. */
+void nc_kernel_set_console_keys(const uint8_t *cert_key, const uint8_t *hd_key);
+/* The console's EEPROM image (ex.c), the encrypted section in the clear. */
+const uint8_t *nc_kernel_eeprom(NcKernel *k);
 
 /* XLaunchNewImage: a title quick-reboots (HalReturnToFirmware 2) into another
  * XBE with a launch data page. The page goes to the file at nc_kernel_relaunch_file;
@@ -390,6 +452,14 @@ void nc_kernel_relaunch_file(char *out, size_t n);
 /* The launch page's XBE as a path on the disc ("\morrowind.xbe"), false when it
  * names no disc file. */
 bool nc_kernel_launch_xbe(const uint8_t page[NC_LAUNCH_PAGE], char *out, size_t n);
+/* A launch page naming an XBE on the hard disk ("\Device\Harddisk0\PartitionN\dir;f.xbe"):
+ * its partition, its folder ("XODash", "" at the root) and file name. */
+bool nc_kernel_launch_hdd(const uint8_t page[NC_LAUNCH_PAGE], int *part, char *dir, size_t dn, char *file,
+                          size_t fn);
+/* The same of a path ("\\Device\\Harddisk0\\PartitionN\\dir\\f.xbe" or "...dir;f.xbe"),
+ * and a launch page's path as it is. */
+bool nc_kernel_hdd_path(const char *path, int *part, char *dir, size_t dn, char *file, size_t fn);
+void nc_kernel_launch_path(const uint8_t page[NC_LAUNCH_PAGE], char *out, size_t n);
 /* After title_loaded on a relaunch: a contiguous page with page's contents
  * becomes LaunchDataPage. */
 void nc_kernel_launch_page_restore(NcKernel *k, const uint8_t page[NC_LAUNCH_PAGE]);
@@ -423,6 +493,9 @@ void nc_ke_time_stale(void);
  * time stands still between the two; _end returns how long that was (ns). */
 void nc_ke_pause_begin(void);
 uint64_t nc_ke_pause_end(void);
+/* The guest's CPU: from now on the guest's time runs speed times the host's
+ * (nc_speed: fast-forward), going on from where it is. */
+void nc_ke_set_speed(unsigned speed);
 /* A time in nc_ke_now_ns's terms on the host's CLOCK_MONOTONIC (a timed
  * wait's deadline): later by the time the emulation was paused. */
 uint64_t nc_ke_host_ns(uint64_t guest_ns);
@@ -434,6 +507,9 @@ void nc_kernel_pause_point(NcKernel *k, NcFrame *f, bool idle);
 /* The host cycle counter when the current pause began (RDTSC stood still
  * from there). */
 uint64_t nc_kernel_pause_cycles(void);
+/* RDTSC's fast-forward counts from the next entry on (a pause, a savestate
+ * set the count). */
+void nc_kernel_speed_restart(void);
 /* debug: an x86mmio site's state: 1 hooked, -n dropped (n strikes), 0 none */
 int nc_x86mmio_site_state(uint32_t eip);
 /* Now as NT times: system time (FILETIME) and interrupt time (since boot), 100 ns. */
@@ -506,6 +582,9 @@ void nc_xc_register(NcKernel *k);
 /* Where the hard disk's partitions live on the host (PartitionN under it). */
 void nc_io_set_hdd_root(const char *path);
 const char *nc_io_hdd_root(void);
+/* The host path of a path in a partition, names matched case-insensitively:
+ * 1 it exists, 0 only its last part is missing, -1 a folder on its way is. */
+int nc_io_host_path(int part, const char *rel, char *out, size_t cap);
 /* A file object's handle closed (ob.c). */
 void nc_io_close(NcKernel *k, uint32_t object);
 /* Completes the overlapped disc reads the reader thread finished (cheap when
@@ -537,6 +616,10 @@ void nc_apc_return(NcKernel *k, NcFrame *f);
 /* rtl.c: RtlNtStatusToDosError. */
 uint32_t nc_rtl_status_to_dos(uint32_t status);
 
+/* The pad MmClaimGpuInstanceMemory reports above the GPU's memory, at the
+ * top of RAM (mm.c), kept from allocations from boot. */
+#define NC_GPU_INSTANCE_PAD 0x10000u
+
 /* intr.c: interrupt objects and delivery. */
 void nc_intr_register(NcKernel *k);
 /* Delivers the highest-priority deliverable asserted line (readies the ISR
@@ -544,6 +627,10 @@ void nc_intr_register(NcKernel *k);
 bool nc_intr_dispatch(NcKernel *k, bool cpu_enabled);
 /* An ISR returned to the stub. */
 void nc_intr_return(NcKernel *k);
+/* Interrupt work comes before the clock: an ISR or DPC running or queued, or
+ * an asserted line deliverable now that rose since it was last put first.
+ * Timers and wait timeouts that fell due meanwhile wait for it. */
+bool nc_intr_ahead(NcKernel *k);
 
 /* Writes the last kernel calls to fd (fault reports; async-signal tolerant). */
 void nc_kernel_dump_recent(int fd);

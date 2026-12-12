@@ -10,8 +10,10 @@
 #include "native/core/xbe_load.h"
 #include "native/core/xdvdfs.h"
 #include "native/dev/dev.h"
+#include "native/kernel/xc_crypto.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
@@ -134,6 +136,24 @@ void nc_kernel_set_video(int64_t flags, int av_pack)
     g_av_pack = av_pack;
 }
 
+/* x1box: the console keys of xemu's console (nc_kernel_set_console_keys),
+ * so that saves are signed as xemu signs them: one hard disk for both
+ * cores. */
+static uint8_t g_cert_key[16], g_console_hd[16];
+static bool g_have_cert, g_have_hd;
+
+void nc_kernel_set_console_keys(const uint8_t *cert_key, const uint8_t *hd_key)
+{
+    g_have_cert = cert_key != NULL;
+    g_have_hd = hd_key != NULL;
+    if (cert_key) {
+        memcpy(g_cert_key, cert_key, 16);
+    }
+    if (hd_key) {
+        memcpy(g_console_hd, hd_key, 16);
+    }
+}
+
 /* The app's language (nc_kernel_set_language); 0 keeps the stored one. */
 static int g_language;
 
@@ -218,6 +238,57 @@ static uint8_t *eeprom(NcKernel *k)
             eeprom_create(k);
             eeprom_store();
             nc_log("hakuX-native", "ex: new console EEPROM in %s", p);
+        }
+        /* Every console got the same MAC (eeprom_create's, 00:50:F2:00:00:01):
+         * two on one LAN must differ for System Link, so this one takes a
+         * random one of the prefix, kept. Saves are signed with the HD key,
+         * not the MAC: they stay valid. */
+        static const uint8_t k_shared_mac[6] = {0x00, 0x50, 0xF2, 0x00, 0x00, 0x01};
+        if (!memcmp(g_eeprom + 0x40, k_shared_mac, sizeof(k_shared_mac))) {
+            do {
+                arc4random_buf(g_eeprom + 0x43, 3);
+            } while (!memcmp(g_eeprom + 0x40, k_shared_mac, sizeof(k_shared_mac)));
+            eeprom_seal();
+            eeprom_store();
+            nc_log("hakuX-native", "ex: this console's MAC is now %02x:%02x:%02x:%02x:%02x:%02x", g_eeprom[0x40],
+                   g_eeprom[0x41], g_eeprom[0x42], g_eeprom[0x43], g_eeprom[0x44], g_eeprom[0x45]);
+        }
+        /* The HD key, which titles sign their saves with, was the 16 bytes
+         * at 0x36 (serial and MAC); it is kept in its own field (0x1C, the
+         * encrypted section's) from now on, so a new serial or MAC leaves
+         * every save valid. */
+        static const uint8_t k_zero16[16];
+        if (!memcmp(g_eeprom + 0x1C, k_zero16, 16)) {
+            memcpy(g_eeprom + 0x1C, g_eeprom + 0x36, 16);
+            eeprom_store();
+        }
+        /* x1box: xemu's console's HD key, kept, so that saves locked to the
+         * console are xemu's too (the app re-signs the ones made before:
+         * HakuxSaveResigner, which keeps the key this had) */
+        if (g_have_hd && memcmp(g_eeprom + 0x1C, g_console_hd, 16)) {
+            memcpy(g_eeprom + 0x1C, g_console_hd, 16);
+            eeprom_store();
+            nc_log("hakuX-native", "ex: the HD key is xemu's console's now");
+        }
+        /* Every console had the same serial (eeprom_create's) and an empty
+         * online key: Insignia (Xbox Live) tells consoles apart by them, so
+         * this one takes its own, kept. */
+        if (!memcmp(g_eeprom + 0x34, "000000000001", 12)) {
+            uint8_t r[12];
+            arc4random_buf(r, sizeof(r));
+            for (int i = 0; i < 12; i++) {
+                g_eeprom[0x34 + i] = (uint8_t)('0' + r[i] % 10);
+            }
+            if (g_eeprom[0x34] == '0') {
+                g_eeprom[0x34] = '1';
+            }
+            if (!memcmp(g_eeprom + 0x48, k_zero16, 16)) {
+                arc4random_buf(g_eeprom + 0x48, 16);
+            }
+            eeprom_seal();
+            eeprom_store();
+            nc_log("hakuX-native", "ex: this console's serial is now %.12s, with an online key of its own",
+                   (const char *)g_eeprom + 0x34);
         }
         /* The regions follow the running title (a library mixes NTSC and
          * PAL discs); the rest stays as stored. A title always sees the
@@ -334,6 +405,7 @@ static uint64_t XeLoadSection(NcKernel *k, NcFrame *f, const uint32_t *a)
     if (!nc_disc_read(k->disc, k->xbe_file, raw, dst, rsize < vsize ? rsize : vsize)) {
         return 0xC000009Cu; /* STATUS_DEVICE_DATA_ERROR */
     }
+    nc_kernel_section_fixups(k, va, vsize, section_name(k, s));
     nc_cpu_invalidate(k->cpu, va, vsize);
     return NC_STATUS_SUCCESS;
 }
@@ -567,15 +639,28 @@ static uint64_t AvSendTVEncoderOption(NcKernel *k, NcFrame *f, const uint32_t *a
     return 0;
 }
 
+/* AV mode encodings: WSS for anamorphic SD, and the two wide HD timings. */
+#define AV_MODE_WSS 0x10000000u
+#define AV_MODE_720P 0x880B0A02u
+#define AV_MODE_1080I 0x880E0C03u
+
 /* AvSetDisplayMode(RegisterBase, Step, Mode, Format, Pitch, FrameBuffer) */
 static uint64_t AvSetDisplayMode(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     nc_log("hakuX-native", "av: display mode %08x format %08x pitch %u fb %08x", a[2], a[3], a[4], a[5]);
     if (a[2]) {
+        const uint32_t mode = a[2];
+        nc_dev_av_set_widescreen((mode & AV_MODE_WSS) || mode == AV_MODE_720P || mode == AV_MODE_1080I);
         /* AV mode bit 30: the 50 Hz modes (PAL 576-line timings, as
          * 0x58030314 is); the 480-line, 480p and HD modes are 60 Hz. */
         nc_dev_nv2a_refresh(a[2] & 0x40000000u ? 50 : 60);
         nc_dev_nv2a_display_mode(a[4], a[3], a[2] & 0x40000000u ? 50 : 60);
+    }
+    /* The kernel points the scanout at the frame buffer. D3D flips move it
+     * after; nxdk's XVideoSetMode never does, its programs (SDL, the Insignia
+     * Setup Assistant) draw into this one with the CPU. */
+    if (a[5]) {
+        nc_dev_nv2a_display_start(a[5] & 0x7FFFFFFFu);
     }
     return 0;
 }
@@ -594,6 +679,19 @@ static uint64_t HalReadWritePCISpace(NcKernel *k, NcFrame *f, const uint32_t *a)
 static uint64_t HalNothing(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     return 0;
+}
+
+/* PhyGetLinkState(Update): XNET_ETHERNET_LINK_* flags, a 100 Mb/s full-duplex
+ * link while System Link has a wire (nvnet.c), else 0: the cable is out. */
+static uint64_t PhyGetLinkState(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    const uint32_t state = nc_dev_nvnet_link_up() ? 0x01u | 0x02u | 0x08u : 0; /* ACTIVE | 100MBPS | FULL_DUPLEX */
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        nc_log("hakuX-native", "phy: the title asks for the link: %s", state ? "up, 100 Mb/s full duplex" : "down");
+    }
+    return state;
 }
 
 static uint32_t data_va(NcKernel *k, const char *name);
@@ -630,6 +728,48 @@ bool nc_kernel_launch_xbe(const uint8_t page[NC_LAUNCH_PAGE], char *out, size_t 
     return m > 1;
 }
 
+void nc_kernel_launch_path(const uint8_t page[NC_LAUNCH_PAGE], char *out, size_t n)
+{
+    snprintf(out, n, "%.*s", LAUNCH_PATH_LEN, (const char *)page + LAUNCH_PATH_OFF);
+}
+
+bool nc_kernel_hdd_path(const char *p, int *part, char *dir, size_t dn, char *file, size_t fn)
+{
+    static const char hd[] = "\\Device\\Harddisk0\\Partition";
+    if (strncasecmp(p, hd, sizeof(hd) - 1) != 0 || p[sizeof(hd) - 1] < '1' || p[sizeof(hd) - 1] > '9') {
+        return false;
+    }
+    *part = p[sizeof(hd) - 1] - '0';
+    const char *rest = p + sizeof(hd);
+    /* "dir;file" (XLaunchNewImage's, the dashboard's), or a whole path (Halo 2's
+     * title update, "...\\TDATA\\4d530064\\$u\\default.xbe") */
+    const char *semi = strchr(rest, ';');
+    if (!semi) {
+        semi = strrchr(rest, '\\');
+    }
+    if (!semi || !semi[1]) {
+        return false;
+    }
+    while (*rest == '\\') {
+        rest++;
+    }
+    size_t dl = rest < semi ? (size_t)(semi - rest) : 0;
+    while (dl && rest[dl - 1] == '\\') {
+        dl--;
+    }
+    snprintf(dir, dn, "%.*s", (int)dl, rest);
+    snprintf(file, fn, "%s", semi + 1);
+    return true;
+}
+
+bool nc_kernel_launch_hdd(const uint8_t page[NC_LAUNCH_PAGE], int *part, char *dir, size_t dn, char *file,
+                          size_t fn)
+{
+    char p[LAUNCH_PATH_LEN + 1];
+    nc_kernel_launch_path(page, p, sizeof(p));
+    return nc_kernel_hdd_path(p, part, dir, dn, file, fn);
+}
+
 void nc_kernel_launch_page_restore(NcKernel *k, const uint8_t page[NC_LAUNCH_PAGE])
 {
     const uint32_t slot = data_va(k, "LaunchDataPage");
@@ -650,8 +790,12 @@ static uint64_t HalReturnToFirmware(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     const uint32_t slot = data_va(k, "LaunchDataPage");
     const uint32_t page = slot ? nc_vm_rd32(k->vm, slot) : 0;
-    char xbe[LAUNCH_PATH_LEN] = "";
-    if (a[0] == 2 && page && nc_kernel_launch_xbe(nc_vm_host(k->vm, page), xbe, sizeof(xbe))) {
+    char xbe[LAUNCH_PATH_LEN] = "", dir[LAUNCH_PATH_LEN], file[LAUNCH_PATH_LEN];
+    int part;
+    if (a[0] == 2 && page &&
+        (nc_kernel_launch_xbe(nc_vm_host(k->vm, page), xbe, sizeof(xbe)) ||
+         (nc_kernel_launch_hdd(nc_vm_host(k->vm, page), &part, dir, sizeof(dir), file, sizeof(file)) &&
+          snprintf(xbe, sizeof(xbe), "Partition%d\\%s%s%s", part, dir, *dir ? "\\" : "", file) > 0))) {
         char path[512];
         nc_kernel_relaunch_file(path, sizeof(path));
         FILE *fp = fopen(path, "wb");
@@ -676,6 +820,37 @@ static uint64_t HalReturnToFirmware(NcKernel *k, NcFrame *f, const uint32_t *a)
     nc_kernel_request_stop(k, f, "title returned to the firmware (routine %u%s%s)", a[0],
                            page ? ", launch path " : "", launch);
     return 0;
+}
+
+/* ExReadWriteRefurbInfo(RefurbInfo, ValueLength, DoWrite): the hard disk's
+ * refurb record (power cycles, first set time). Read: none kept (zeros, as
+ * a new console's); a write is taken and dropped. Only the dashboard asks. */
+static uint64_t ExReadWriteRefurbInfo(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    if (!a[2] && a[0] && a[1] && a[1] <= 0x1000) {
+        memset(nc_vm_host(k->vm, a[0]), 0, a[1]);
+    }
+    return NC_STATUS_SUCCESS;
+}
+
+/* HalEnableSecureTrayEject(): the eject button; no tray here. */
+static uint64_t HalEnableSecureTrayEject(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    return 0;
+}
+
+/* HalReadSMCTrayState(TrayState, TrayStateChangeCount): closed, no disc.
+ * Only the dashboard asks; with a disc it would boot it (the dashboard's own
+ * image when it runs from one). */
+static uint64_t HalReadSMCTrayState(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    if (a[0]) {
+        nc_vm_wr32(k->vm, a[0], 0x40);      /* SMC_TRAY_STATE_CLOSED, no media */
+    }
+    if (a[1]) {
+        nc_vm_wr32(k->vm, a[1], 0);
+    }
+    return NC_STATUS_SUCCESS;
 }
 
 static uint64_t HalInitiateShutdown(NcKernel *k, NcFrame *f, const uint32_t *a)
@@ -754,6 +929,7 @@ static uint32_t data_va(NcKernel *k, const char *name)
 void nc_kernel_title_loaded(NcKernel *k, const NcDisc *disc, const NcDiscFile *xbe, uint32_t xbe_base,
                             uint32_t image_size)
 {
+    nc_dev_av_set_widescreen(false);
     k->disc = disc;
     k->xbe_file = xbe;
     k->xbe_base = xbe_base;
@@ -777,14 +953,65 @@ void nc_kernel_title_loaded(NcKernel *k, const NcDisc *disc, const NcDiscFile *x
         nc_vm_wr32(k->vm, s + 4, buf);
     }
     nc_kernel_set_hd_key(k);
+
+    /* XGetAVPack returns *HalBootSMCVideoMode: the SMC's AV pack register,
+     * which the kernel reads at boot. Left 0 it is SCART, and a title that
+     * gates its HD modes on component (Halo 2) stayed in 480i. */
+    s = data_va(k, "HalBootSMCVideoMode");
+    if (s) {
+        nc_vm_wr32(k->vm, s, av_pack_smc());
+    }
+}
+
+const uint8_t *nc_kernel_eeprom(NcKernel *k)
+{
+    return eeprom(k);
+}
+
+/*
+ * x1box: the title's keys as the console's kernel makes them at its start,
+ * each HMAC-SHA1(the certificate key, the key the XBE's certificate holds)
+ * cut to 16 bytes: XboxSignatureKey (its saves, certificate +0xC0),
+ * XboxLANKey (System Link, +0xB0), XboxAlternateSignatureKeys (the saves of
+ * the alternate title IDs it reads, +0xD0, 16 of them). Without the
+ * certificate key (no BIOS dump) they stay the zero placeholders.
+ */
+static void derive_keys(NcKernel *k, const char *name, uint32_t src, unsigned n)
+{
+    const uint32_t va = data_va(k, name);
+    if (!va) {
+        return;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        uint8_t d[20];
+        nc_hmac_sha1(g_cert_key, 16, nc_vm_host(k->vm, src + 16 * i), 16, NULL, 0, d);
+        memcpy(nc_vm_host(k->vm, va + 16 * i), d, 16);
+    }
+}
+
+static void set_title_keys(NcKernel *k)
+{
+    if (!g_have_cert || !k->xbe_base) {
+        return;
+    }
+    const uint32_t cert = nc_vm_rd32(k->vm, k->xbe_base + 0x118);
+    if (nc_vm_phys(k->vm, cert) == UINT32_MAX || nc_vm_phys(k->vm, cert + 0x1CF) == UINT32_MAX ||
+        nc_vm_rd32(k->vm, cert) < 0x1D0) {
+        nc_log("hakuX-native", "ex: the title's certificate has no keys: they stay zero");
+        return;
+    }
+    derive_keys(k, "XboxSignatureKey", cert + 0xC0, 1);
+    derive_keys(k, "XboxLANKey", cert + 0xB0, 1);
+    derive_keys(k, "XboxAlternateSignatureKeys", cert + 0xD0, 16);
 }
 
 void nc_kernel_set_hd_key(NcKernel *k)
 {
     const uint32_t va = data_va(k, "XboxHDKey");
     if (va) {
-        memcpy(nc_vm_host(k->vm, va), eeprom(k) + 0x36, 16);
+        memcpy(nc_vm_host(k->vm, va), eeprom(k) + 0x1C, 16);   /* see eeprom() */
     }
+    set_title_keys(k);
 }
 
 void nc_ex_register(NcKernel *k)
@@ -809,13 +1036,16 @@ void nc_ex_register(NcKernel *k)
     nc_kernel_impl(k, "HalRegisterShutdownNotification", HalNothing);
     nc_kernel_impl(k, "HalIsResetOrShutdownPending", HalNothing);
     nc_kernel_impl(k, "HalReturnToFirmware", HalReturnToFirmware);
+    nc_kernel_impl(k, "HalReadSMCTrayState", HalReadSMCTrayState);
+    nc_kernel_impl(k, "ExReadWriteRefurbInfo", ExReadWriteRefurbInfo);
+    nc_kernel_impl(k, "HalEnableSecureTrayEject", HalEnableSecureTrayEject);
     nc_kernel_impl(k, "HalInitiateShutdown", HalInitiateShutdown);
     nc_kernel_impl(k, "HalReadSMBusValue", HalReadSMBusValue);
     nc_kernel_impl(k, "HalWriteSMBusValue", HalNothing);
     nc_kernel_impl(k, "FscGetCacheSize", FscGetCacheSize);
     nc_kernel_impl(k, "FscSetCacheSize", HalNothing);
-    nc_kernel_impl(k, "PhyGetLinkState", HalNothing);
-    nc_kernel_impl(k, "PhyInitialize", HalNothing);
+    nc_kernel_impl(k, "PhyGetLinkState", PhyGetLinkState);
+    nc_kernel_impl(k, "PhyInitialize", HalNothing);     /* STATUS_SUCCESS: the PHY is ready (nvnet.c) */
     nc_kernel_impl(k, "KeBugCheck", KeBugCheck);
     nc_kernel_impl(k, "KeStallExecutionProcessor", HalNothing);
     nc_kernel_impl(k, "KeSaveFloatingPointState", KeFloatingPointState);

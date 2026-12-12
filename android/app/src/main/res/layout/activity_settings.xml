@@ -47,6 +47,31 @@
             android:text="@string/settings_title"
             android:textAppearance="@style/TextAppearance.Material3.HeadlineMedium" />
 
+          <!-- ── FILES ── -->
+          <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:background="@drawable/section_header_background"
+            android:text="@string/settings_section_files"
+            android:textAppearance="@style/TextAppearance.Material3.LabelLarge"
+            android:textColor="@color/xemu_green_light" />
+
+          <!-- One row per file (SettingsActivity.bindFileRows): what is set, and Change. -->
+          <LinearLayout
+            android:id="@+id/settings_files_rows"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:orientation="vertical" />
+
+          <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginTop="8dp"
+            android:layout_marginBottom="16dp"
+            android:background="@color/xemu_outline_variant" />
+
           <!-- ── DISPLAY ── -->
           <TextView
             android:layout_width="wrap_content"
@@ -197,7 +222,11 @@
               android:layout_width="0dp"
               android:layout_height="wrap_content"
               android:layout_weight="1"
-              android:text="@string/settings_resolution_scale_1x" />
+              android:minWidth="0dp"
+              android:paddingStart="0dp"
+              android:paddingEnd="0dp"
+              android:maxLines="1"
+              android:text="@string/settings_resolution_scale_1x_short" />
 
             <com.google.android.material.button.MaterialButton
               android:id="@+id/btn_scale_2x"
@@ -205,7 +234,11 @@
               android:layout_width="0dp"
               android:layout_height="wrap_content"
               android:layout_weight="1"
-              android:text="@string/settings_resolution_scale_2x" />
+              android:minWidth="0dp"
+              android:paddingStart="0dp"
+              android:paddingEnd="0dp"
+              android:maxLines="1"
+              android:text="@string/settings_resolution_scale_2x_short" />
 
             <com.google.android.material.button.MaterialButton
               android:id="@+id/btn_scale_3x"
@@ -213,7 +246,47 @@
               android:layout_width="0dp"
               android:layout_height="wrap_content"
               android:layout_weight="1"
-              android:text="@string/settings_resolution_scale_3x" />
+              android:minWidth="0dp"
+              android:paddingStart="0dp"
+              android:paddingEnd="0dp"
+              android:maxLines="1"
+              android:text="@string/settings_resolution_scale_3x_short" />
+
+            <com.google.android.material.button.MaterialButton
+              android:id="@+id/btn_scale_4x"
+              style="?attr/materialButtonOutlinedStyle"
+              android:layout_width="0dp"
+              android:layout_height="wrap_content"
+              android:layout_weight="1"
+              android:minWidth="0dp"
+              android:paddingStart="0dp"
+              android:paddingEnd="0dp"
+              android:maxLines="1"
+              android:text="@string/settings_resolution_scale_4x_short" />
+
+            <com.google.android.material.button.MaterialButton
+              android:id="@+id/btn_scale_5x"
+              style="?attr/materialButtonOutlinedStyle"
+              android:layout_width="0dp"
+              android:layout_height="wrap_content"
+              android:layout_weight="1"
+              android:minWidth="0dp"
+              android:paddingStart="0dp"
+              android:paddingEnd="0dp"
+              android:maxLines="1"
+              android:text="@string/settings_resolution_scale_5x_short" />
+
+            <com.google.android.material.button.MaterialButton
+              android:id="@+id/btn_scale_6x"
+              style="?attr/materialButtonOutlinedStyle"
+              android:layout_width="0dp"
+              android:layout_height="wrap_content"
+              android:layout_weight="1"
+              android:minWidth="0dp"
+              android:paddingStart="0dp"
+              android:paddingEnd="0dp"
+              android:maxLines="1"
+              android:text="@string/settings_resolution_scale_6x_short" />
 
           </com.google.android.material.button.MaterialButtonToggleGroup>
 
@@ -257,6 +330,14 @@
               android:layout_height="wrap_content"
               android:layout_weight="1"
               android:text="@string/settings_display_mode_16_9" />
+
+            <com.google.android.material.button.MaterialButton
+              android:id="@+id/btn_display_auto"
+              style="?attr/materialButtonOutlinedStyle"
+              android:layout_width="0dp"
+              android:layout_height="wrap_content"
+              android:layout_weight="1"
+              android:text="@string/settings_display_mode_auto" />
 
           </com.google.android.material.button.MaterialButtonToggleGroup>
 
@@ -367,13 +448,22 @@
             android:textAppearance="@style/TextAppearance.Material3.BodySmall"
             android:textColor="@color/xemu_text_muted" />
 
-          <com.google.android.material.materialswitch.MaterialSwitch
-            android:id="@+id/switch_chihiro"
+          <TextView
+            android:id="@+id/settings_chihiro_bios_status"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="8dp"
-            android:text="@string/settings_chihiro_enable"
+            android:text="@string/settings_chihiro_bios_missing"
+            android:textAppearance="@style/TextAppearance.Material3.BodySmall"
             android:textColor="@color/xemu_text_muted" />
+
+          <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_pick_chihiro_bios"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:text="@string/settings_chihiro_bios_pick" />
 
           <TextView
             android:id="@+id/settings_chihiro_mbrom_status"
@@ -816,6 +906,14 @@
               android:text="@string/settings_insignia_register_action" />
           </LinearLayout>
 
+          <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_insignia_import_dashboard"
+            style="@style/Widget.Xemu.Button.Outlined.Pill"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="6dp"
+            android:text="@string/settings_dashboard_import_action" />
+
           <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -839,7 +937,23 @@
               android:layout_width="0dp"
               android:layout_height="wrap_content"
               android:layout_weight="1"
+              android:minWidth="0dp"
+              android:paddingStart="0dp"
+              android:paddingEnd="0dp"
+              android:maxLines="1"
               android:text="@string/settings_lan_off" />
+
+            <com.google.android.material.button.MaterialButton
+              android:id="@+id/btn_lan_auto"
+              style="?attr/materialButtonOutlinedStyle"
+              android:layout_width="0dp"
+              android:layout_height="wrap_content"
+              android:layout_weight="1"
+              android:minWidth="0dp"
+              android:paddingStart="0dp"
+              android:paddingEnd="0dp"
+              android:maxLines="1"
+              android:text="@string/settings_lan_auto" />
 
             <com.google.android.material.button.MaterialButton
               android:id="@+id/btn_lan_host"
@@ -847,6 +961,10 @@
               android:layout_width="0dp"
               android:layout_height="wrap_content"
               android:layout_weight="1"
+              android:minWidth="0dp"
+              android:paddingStart="0dp"
+              android:paddingEnd="0dp"
+              android:maxLines="1"
               android:text="@string/settings_lan_host" />
 
             <com.google.android.material.button.MaterialButton
@@ -855,8 +973,42 @@
               android:layout_width="0dp"
               android:layout_height="wrap_content"
               android:layout_weight="1"
+              android:minWidth="0dp"
+              android:paddingStart="0dp"
+              android:paddingEnd="0dp"
+              android:maxLines="1"
               android:text="@string/settings_lan_join" />
+
+            <com.google.android.material.button.MaterialButton
+              android:id="@+id/btn_lan_kai"
+              style="?attr/materialButtonOutlinedStyle"
+              android:layout_width="0dp"
+              android:layout_height="wrap_content"
+              android:layout_weight="1"
+              android:minWidth="0dp"
+              android:paddingStart="0dp"
+              android:paddingEnd="0dp"
+              android:maxLines="1"
+              android:text="@string/settings_lan_kai" />
           </com.google.android.material.button.MaterialButtonToggleGroup>
+
+          <com.google.android.material.textfield.TextInputLayout
+            android:id="@+id/input_kai_host"
+            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="@string/settings_kai_engine_address"
+            android:visibility="gone">
+
+            <com.google.android.material.textfield.TextInputEditText
+              android:id="@+id/edit_kai_host"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:imeOptions="actionDone"
+              android:inputType="textUri"
+              android:maxLines="1" />
+          </com.google.android.material.textfield.TextInputLayout>
 
           <LinearLayout
             android:id="@+id/layout_lan_join"
@@ -1256,11 +1408,12 @@
           </LinearLayout>
 
           <com.google.android.material.button.MaterialButton
-            android:id="@+id/btn_settings_save"
+            android:id="@+id/btn_reset_all_settings"
+            style="@style/Widget.Xemu.Button.Outlined.Pill"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="24dp"
-            android:text="@string/settings_save" />
+            android:layout_marginTop="8dp"
+            android:text="@string/settings_reset_all_action" />
 
         </LinearLayout>
       </com.google.android.material.card.MaterialCardView>

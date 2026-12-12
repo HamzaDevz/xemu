@@ -359,6 +359,14 @@ static bool service_td(Ohci *o, uint32_t ed_pa, uint32_t ed[4])
         r = d->data ? d->data(d, pid == PID_IN, ep, buf, (int)len) : NC_USB_STALL;
     }
     if (r == NC_USB_NAK) {
+        if (g_trace) {
+            static unsigned s_naks;
+            if (s_naks < 40) {
+                s_naks++;
+                nc_log("hakuX-native-usb", "td %08x addr %u ep %d %s len %u NAK", td_pa, (unsigned)ED_FA(ed[0]), ep,
+                       pid == PID_IN ? "IN" : pid == PID_OUT ? "OUT" : "SETUP", len);
+            }
+        }
         return false;
     }
     o->tds++;
@@ -508,6 +516,11 @@ static void frame(Ohci *o)
     }
     o->intr_status |= INT_SF;
     update_irq(o);
+    for (unsigned i = 0; i < ROOT_PORTS; i++) {
+        if (o->dev[i] && o->dev[i]->frame) {
+            o->dev[i]->frame(o->dev[i]);
+        }
+    }
 }
 
 static void *frame_thread(void *arg)
@@ -656,6 +669,44 @@ static void ohci_write(void *opaque, uint32_t off, uint64_t value, unsigned size
     pthread_mutex_unlock(&o->lock);
 }
 
+/* Players 1-4 on root ports 3, 4, 1, 2 (ohci_init); their controllers, each
+ * a hub with the Duke on its port 1, plugged in or not. */
+static const unsigned k_port_map[4] = {3, 4, 1, 2};
+static NcUsbDev *g_pad_hub[4];
+static bool g_front_hub;
+
+void nc_dev_ohci_set_pads(unsigned mask)
+{
+    Ohci *o = &g_ohci;
+    if (g_front_hub || !g_pad_hub[0] || nc_chihiro_enabled()) {
+        return;                             /* the front panel hub's ports stay as booted */
+    }
+    pthread_mutex_lock(&o->lock);
+    unsigned changes = 0;
+    for (unsigned p = 0; p < 4; p++) {
+        const unsigned i = k_port_map[p] - 1;
+        const bool want = (mask >> p) & 1, have = o->dev[i] != NULL;
+        if (want == have) {
+            continue;
+        }
+        if (want) {
+            o->dev[i] = g_pad_hub[p];
+            nc_usb_reset(o->dev[i]);
+            o->port[i] = (o->port[i] & ~(PORT_PES | PORT_PSS)) | PORT_CCS | PORT_CSC |
+                         (o->dev[i]->low_speed ? PORT_LSDA : 0);
+        } else {
+            o->dev[i] = NULL;
+            o->port[i] = (o->port[i] & ~(PORT_CCS | PORT_PES | PORT_PSS | PORT_LSDA)) | PORT_CSC;
+        }
+        nc_log("hakuX-native-usb", "player %u's controller %s", p + 1, want ? "plugged in" : "unplugged");
+        changes++;
+    }
+    if (changes) {
+        set_interrupt(o, INT_RHSC);         /* the guest's hub driver sees the port change */
+    }
+    pthread_mutex_unlock(&o->lock);
+}
+
 /* NC_PAD_MASK: which of players 1-4 have a controller plugged in (bit n:
  * player n + 1; hex, the app's controller slots); else NC_PADS, how many
  * from player 1 (default 1). */
@@ -684,19 +735,28 @@ void nc_dev_ohci_init(struct NcVm *vm)
      * doesn't enumerate past here yet. */
     const char *fh = getenv("NC_USB_FRONT_HUB");
     const bool front_hub = fh && atoi(fh) != 0;
-    if (players) {
-        static const unsigned k_port_map[4] = {3, 4, 1, 2};
+    g_front_hub = front_hub;
+    /* Every player's controller is made; those not plugged in wait for
+     * nc_dev_ohci_set_pads (the app's controllers coming and going). */
+    for (unsigned p = 0; p < 4; p++) {
+        g_pad_hub[p] = nc_usb_hub_new(3);
+        nc_usb_hub_attach(g_pad_hub[p], 1, nc_xid_gamepad_new(p));
+    }
+    if (nc_chihiro_enabled()) {
+        /* A Chihiro: the baseboard's AN2131s on ports 1 and 2, no controllers. */
+        nc_chihiro_init(&o->dev[0], &o->dev[1]);
+        players = 0;
+        mask = 0;
+    } else if (players) {
         NcUsbDev *front = front_hub ? nc_usb_hub_new(4) : NULL;
         for (unsigned p = 0; p < 4; p++) {
             if (!((mask >> p) & 1)) {
                 continue;
             }
-            NcUsbDev *pad_hub = nc_usb_hub_new(3);
-            nc_usb_hub_attach(pad_hub, 1, nc_xid_gamepad_new(p));
             if (front) {
-                nc_usb_hub_attach(front, k_port_map[p], pad_hub);
+                nc_usb_hub_attach(front, k_port_map[p], g_pad_hub[p]);
             } else {
-                o->dev[k_port_map[p] - 1] = pad_hub;
+                o->dev[k_port_map[p] - 1] = g_pad_hub[p];
             }
         }
         if (front) {
@@ -737,6 +797,18 @@ bool nc_usb_state_save(NcBuf *b)
     Ohci *o = &g_ohci;
     pthread_mutex_lock(&o->lock);
     nc_rec_put(b, &nc_rec_Ohci, o);
+    if (nc_chihiro_enabled()) {
+        /* the baseboard's AN2131s on their root ports, no hubs: their USB
+         * side here, the rest in CHIH (chihiro.c) */
+        for (unsigned i = 0; i < ROOT_PORTS; i++) {
+            nc_buf_u8(b, o->dev[i] != NULL);
+            if (o->dev[i]) {
+                nc_rec_put(b, &nc_rec_NcUsbDev, o->dev[i]);
+            }
+        }
+        pthread_mutex_unlock(&o->lock);
+        return true;
+    }
     for (unsigned i = 0; i < ROOT_PORTS; i++) {
         NcUsbDev *hub = o->dev[i];
         nc_buf_u8(b, hub != NULL);
@@ -766,6 +838,28 @@ bool nc_usb_state_load(NcRd *r, unsigned v)
     uint32_t fresh_port[ROOT_PORTS];
     memcpy(fresh_port, o->port, sizeof(fresh_port));
     nc_rec_get(r, &nc_rec_Ohci, o, v);
+    if (nc_chihiro_enabled()) {
+        /* the boards are always plugged in: a state without one isn't a Chihiro's */
+        bool ok = true;
+        for (unsigned i = 0; i < ROOT_PORTS && !r->fail; i++) {
+            const bool had = nc_rd_u8(r);
+            if (had != (o->dev[i] != NULL)) {
+                ok = false;
+                break;
+            }
+            if (had) {
+                nc_rec_get(r, &nc_rec_NcUsbDev, o->dev[i], v);
+            }
+        }
+        /* as below: the line as the registers say, and the frame thread,
+         * asleep since boot, running the controller the state started */
+        o->irq = !((o->intr & INT_MIE) && (o->intr_status & o->intr & ~INT_MIE));
+        update_irq(o);
+        o->frame_t0_ns = now_ns();
+        pthread_cond_broadcast(&o->run);
+        pthread_mutex_unlock(&o->lock);
+        return ok && !r->fail;
+    }
     unsigned changes = 0;
     for (unsigned i = 0; i < ROOT_PORTS && !r->fail; i++) {
         NcUsbDev *hub = o->dev[i];

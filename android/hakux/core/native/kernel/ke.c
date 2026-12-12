@@ -74,12 +74,15 @@ static uint64_t coarse_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-/* The emulation paused (nc_kernel_pause_point): the guest's time stops where
- * the pause began and goes on from there, the time paused left out (g_off,
- * host ns). A seqlock: the guest's CPU writes, any thread reads. */
+/* The guest's time is g_ag at host time g_ar, and runs g_speed times the
+ * host's from there (fast-forward: nc_ke_set_speed). The emulation paused
+ * (nc_kernel_pause_point): it stops where the pause began (g_tpause_guest)
+ * and goes on from there, the time paused left out. A seqlock: the guest's
+ * CPU writes, any thread reads. */
 static uint32_t g_tseq;
 static bool g_tpaused;
-static uint64_t g_tpause_raw, g_off;
+static uint64_t g_tpause_raw, g_tpause_guest, g_ag, g_ar;
+static uint32_t g_speed = 1;
 
 static uint64_t raw_ns(void)
 {
@@ -96,13 +99,22 @@ static uint64_t guest_of_raw(uint64_t raw)
             continue;                   /* the guest's CPU is writing it */
         }
         const bool p = __atomic_load_n(&g_tpaused, __ATOMIC_RELAXED);
-        const uint64_t pr = __atomic_load_n(&g_tpause_raw, __ATOMIC_RELAXED);
-        const uint64_t off = __atomic_load_n(&g_off, __ATOMIC_RELAXED);
+        const uint64_t pg = __atomic_load_n(&g_tpause_guest, __ATOMIC_RELAXED);
+        const uint64_t ag = __atomic_load_n(&g_ag, __ATOMIC_RELAXED);
+        const uint64_t ar = __atomic_load_n(&g_ar, __ATOMIC_RELAXED);
+        const uint32_t sp = __atomic_load_n(&g_speed, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&g_tseq, __ATOMIC_RELAXED) == s) {
-            return (p ? pr : raw) - off;
+            /* raw read before a new anchor: the anchor's time */
+            return p ? pg : ag + (raw > ar ? raw - ar : 0) * sp;
         }
     }
+}
+
+/* The writer's side: the guest's CPU, under the seqlock. */
+static uint64_t guest_at(uint64_t raw)
+{
+    return g_tpaused ? g_tpause_guest : g_ag + (raw > g_ar ? raw - g_ar : 0) * g_speed;
 }
 
 static void time_write(bool paused)
@@ -110,9 +122,11 @@ static void time_write(bool paused)
     const uint64_t raw = raw_ns();
     __atomic_fetch_add(&g_tseq, 1, __ATOMIC_ACQ_REL);
     if (paused) {
+        __atomic_store_n(&g_tpause_guest, guest_at(raw), __ATOMIC_RELAXED);
         __atomic_store_n(&g_tpause_raw, raw, __ATOMIC_RELAXED);
     } else {
-        __atomic_store_n(&g_off, g_off + (raw - g_tpause_raw), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ag, g_tpause_guest, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ar, raw, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&g_tpaused, paused, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_tseq, 1, __ATOMIC_RELEASE);
@@ -126,9 +140,26 @@ void nc_ke_pause_begin(void)
 
 uint64_t nc_ke_pause_end(void)
 {
-    const uint64_t was = g_off;
     time_write(false);
-    return g_off - was;
+    return g_ar - g_tpause_raw;
+}
+
+void nc_ke_set_speed(unsigned speed)
+{
+    speed = speed < 1 ? 1 : speed;
+    if (speed == g_speed) {
+        return;
+    }
+    const uint64_t raw = raw_ns();
+    __atomic_fetch_add(&g_tseq, 1, __ATOMIC_ACQ_REL);
+    if (!g_tpaused) {
+        /* from now on at the new speed, the guest's time where it is */
+        __atomic_store_n(&g_ag, guest_at(raw), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ar, raw, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_speed, speed, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_tseq, 1, __ATOMIC_RELEASE);
+    g_entry_ns = 0;
 }
 
 void nc_ke_state(uint64_t *boot_ns, uint64_t *time_offset, uint64_t *guest_ns)
@@ -145,7 +176,8 @@ void nc_ke_state_set(uint64_t boot_ns, uint64_t time_offset, uint64_t guest_ns)
     g_time_offset = time_offset;
     const uint64_t raw = raw_ns();
     __atomic_fetch_add(&g_tseq, 1, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&g_off, raw - guest_ns, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ag, guest_ns, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ar, raw, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tpause_raw, raw, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tpaused, false, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_tseq, 1, __ATOMIC_RELEASE);
@@ -154,7 +186,20 @@ void nc_ke_state_set(uint64_t boot_ns, uint64_t time_offset, uint64_t guest_ns)
 
 uint64_t nc_ke_host_ns(uint64_t guest_ns)
 {
-    return guest_ns + __atomic_load_n(&g_off, __ATOMIC_RELAXED);
+    for (;;) {
+        const uint32_t s = __atomic_load_n(&g_tseq, __ATOMIC_ACQUIRE);
+        if (s & 1) {
+            continue;
+        }
+        const uint64_t ag = __atomic_load_n(&g_ag, __ATOMIC_RELAXED);
+        const uint64_t ar = __atomic_load_n(&g_ar, __ATOMIC_RELAXED);
+        const uint32_t sp = __atomic_load_n(&g_speed, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_tseq, __ATOMIC_RELAXED) == s) {
+            /* a time already past: the anchor's, due now */
+            return ar + (guest_ns > ag ? guest_ns - ag : 0) / sp;
+        }
+    }
 }
 
 uint64_t nc_ke_now_ns(void)
@@ -614,13 +659,16 @@ static uint64_t KePulseEvent(NcKernel *k, NcFrame *f, const uint32_t *a)
 /* NtCreateEvent(EventHandle, ObjectAttributes, EventType, InitialState) */
 static uint64_t NtCreateEvent(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    uint32_t ev = nc_ob_create(k, NC_OB_EVENT, 0x10);
+    uint32_t status;
+    uint32_t ev = nc_ob_create_named(k, NC_OB_EVENT, 0x10, a[1], &status);
     if (!ev) {
-        return NC_STATUS_INSUFFICIENT_RESOURCES;
+        return status ? status : NC_STATUS_INSUFFICIENT_RESOURCES;
     }
-    init_header(k, ev, (uint8_t)a[2], 4, (int32_t)(a[3] & 0xff));
+    if (status != NC_STATUS_OBJECT_NAME_EXISTS) {
+        init_header(k, ev, (uint8_t)a[2], 4, (int32_t)(a[3] & 0xff));
+    }
     nc_vm_wr32(k->vm, a[0], nc_ob_handle(k, ev, NC_OB_EVENT));
-    return NC_STATUS_SUCCESS;
+    return status;
 }
 
 /* NtSetEvent(EventHandle, PreviousState) */
@@ -706,14 +754,17 @@ static uint64_t KeReleaseSemaphore(NcKernel *k, NcFrame *f, const uint32_t *a)
 /* NtCreateSemaphore(SemaphoreHandle, ObjectAttributes, InitialCount, MaximumCount) */
 static uint64_t NtCreateSemaphore(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    uint32_t sem = nc_ob_create(k, NC_OB_SEMAPHORE, 0x14);
+    uint32_t status;
+    uint32_t sem = nc_ob_create_named(k, NC_OB_SEMAPHORE, 0x14, a[1], &status);
     if (!sem) {
-        return NC_STATUS_INSUFFICIENT_RESOURCES;
+        return status ? status : NC_STATUS_INSUFFICIENT_RESOURCES;
     }
-    init_header(k, sem, OBJ_SEMAPHORE, 5, (int32_t)a[2]);
-    nc_vm_wr32(k->vm, sem + SEMAPHORE_LIMIT, a[3]);
+    if (status != NC_STATUS_OBJECT_NAME_EXISTS) {
+        init_header(k, sem, OBJ_SEMAPHORE, 5, (int32_t)a[2]);
+        nc_vm_wr32(k->vm, sem + SEMAPHORE_LIMIT, a[3]);
+    }
     nc_vm_wr32(k->vm, a[0], nc_ob_handle(k, sem, NC_OB_SEMAPHORE));
-    return NC_STATUS_SUCCESS;
+    return status;
 }
 
 /* NtReleaseSemaphore(SemaphoreHandle, ReleaseCount, PreviousCount) */
@@ -764,13 +815,16 @@ static uint64_t KeReleaseMutant(NcKernel *k, NcFrame *f, const uint32_t *a)
 /* NtCreateMutant(MutantHandle, ObjectAttributes, InitialOwner) */
 static uint64_t NtCreateMutant(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    uint32_t m = nc_ob_create(k, NC_OB_MUTANT, 0x20);
+    uint32_t status;
+    uint32_t m = nc_ob_create_named(k, NC_OB_MUTANT, 0x20, a[1], &status);
     if (!m) {
-        return NC_STATUS_INSUFFICIENT_RESOURCES;
+        return status ? status : NC_STATUS_INSUFFICIENT_RESOURCES;
     }
-    init_mutant(k, m, a[2] & 0xff);
+    if (status != NC_STATUS_OBJECT_NAME_EXISTS) {
+        init_mutant(k, m, a[2] & 0xff);
+    }
     nc_vm_wr32(k->vm, a[0], nc_ob_handle(k, m, NC_OB_MUTANT));
-    return NC_STATUS_SUCCESS;
+    return status;
 }
 
 /* NtReleaseMutant(MutantHandle, PreviousCount) */
@@ -984,6 +1038,107 @@ static uint64_t RtlTryEnterCriticalSection(NcKernel *k, NcFrame *f, const uint32
         nc_vm_wr32(k->vm, cs + CS_RECURSION, nc_vm_rd32(k->vm, cs + CS_RECURSION) + 1);
         return 1;
     }
+    return 0;
+}
+
+/* ---------------------------------------------------- read / write locks */
+
+/* ERWLOCK: LockCount (-1 free), WritersWaitingCount, ReadersWaitingCount,
+ * ReadersEntryCount, then a synchronization event the writers wait on and a
+ * semaphore the readers do, as the Xbox kernel's (the dashboard's only). */
+enum {
+    RW_LOCK_COUNT = 0x00,
+    RW_WRITERS_WAITING = 0x04,
+    RW_READERS_WAITING = 0x08,
+    RW_READERS_ENTRY = 0x0C,
+    RW_WRITER_EVENT = 0x10,
+    RW_READER_SEMAPHORE = 0x20,
+};
+
+static uint32_t rw_get(NcKernel *k, uint32_t l, uint32_t off)
+{
+    return nc_vm_rd32(k->vm, l + off);
+}
+
+static void rw_set(NcKernel *k, uint32_t l, uint32_t off, uint32_t v)
+{
+    nc_vm_wr32(k->vm, l + off, v);
+}
+
+/* ExInitializeReadWriteLock(ReadWriteLock) */
+static uint64_t ExInitializeReadWriteLock(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    const uint32_t l = a[0];
+    rw_set(k, l, RW_LOCK_COUNT, 0xFFFFFFFFu);
+    rw_set(k, l, RW_WRITERS_WAITING, 0);
+    rw_set(k, l, RW_READERS_WAITING, 0);
+    rw_set(k, l, RW_READERS_ENTRY, 0);
+    init_header(k, l + RW_WRITER_EVENT, OBJ_SYNCHRONIZATION_EVENT, 4, 0);
+    init_header(k, l + RW_READER_SEMAPHORE, OBJ_SEMAPHORE, 5, 0);
+    nc_vm_wr32(k->vm, l + RW_READER_SEMAPHORE + SEMAPHORE_LIMIT, 0x7FFFFFFFu);
+    return 0;
+}
+
+/* ExAcquireReadWriteLockExclusive(ReadWriteLock) */
+static uint64_t ExAcquireReadWriteLockExclusive(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    const uint32_t l = a[0];
+    const int32_t count = (int32_t)rw_get(k, l, RW_LOCK_COUNT) + 1;
+    rw_set(k, l, RW_LOCK_COUNT, (uint32_t)count);
+    if (count != 0) {
+        rw_set(k, l, RW_WRITERS_WAITING, rw_get(k, l, RW_WRITERS_WAITING) + 1);
+        const uint32_t ev = l + RW_WRITER_EVENT;
+        wait(k, &ev, 1, false, 0, 0, false);
+    }
+    return 0;
+}
+
+/* ExAcquireReadWriteLockShared(ReadWriteLock) */
+static uint64_t ExAcquireReadWriteLockShared(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    const uint32_t l = a[0];
+    const int32_t count = (int32_t)rw_get(k, l, RW_LOCK_COUNT) + 1;
+    rw_set(k, l, RW_LOCK_COUNT, (uint32_t)count);
+    if (count != 0 && (rw_get(k, l, RW_READERS_ENTRY) == 0 || rw_get(k, l, RW_WRITERS_WAITING) != 0)) {
+        rw_set(k, l, RW_READERS_WAITING, rw_get(k, l, RW_READERS_WAITING) + 1);
+        const uint32_t sem = l + RW_READER_SEMAPHORE;
+        wait(k, &sem, 1, false, 0, 0, false);
+    } else {
+        rw_set(k, l, RW_READERS_ENTRY, rw_get(k, l, RW_READERS_ENTRY) + 1);
+    }
+    return 0;
+}
+
+/* ExReleaseReadWriteLock(ReadWriteLock): a writer hands the lock to the
+ * readers waiting, if any, else to the next writer; the last reader out, to
+ * a writer. */
+static uint64_t ExReleaseReadWriteLock(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    const uint32_t l = a[0];
+    const int32_t count = (int32_t)rw_get(k, l, RW_LOCK_COUNT) - 1;
+    rw_set(k, l, RW_LOCK_COUNT, (uint32_t)count);
+    if (count == -1) {
+        rw_set(k, l, RW_READERS_ENTRY, 0);
+        return 0;
+    }
+    if (rw_get(k, l, RW_READERS_ENTRY) == 0) {
+        const uint32_t readers = rw_get(k, l, RW_READERS_WAITING);
+        if (readers) {
+            rw_set(k, l, RW_READERS_WAITING, 0);
+            rw_set(k, l, RW_READERS_ENTRY, readers);
+            uint32_t status;
+            release_semaphore(k, l + RW_READER_SEMAPHORE, (int32_t)readers, &status);
+            return 0;
+        }
+    } else {
+        const uint32_t entry = rw_get(k, l, RW_READERS_ENTRY) - 1;
+        rw_set(k, l, RW_READERS_ENTRY, entry);
+        if (entry) {
+            return 0;
+        }
+    }
+    rw_set(k, l, RW_WRITERS_WAITING, rw_get(k, l, RW_WRITERS_WAITING) - 1);
+    set_event(k, l + RW_WRITER_EVENT);
     return 0;
 }
 
@@ -1266,6 +1421,10 @@ void nc_ke_register(NcKernel *k)
 
     nc_kernel_impl(k, "RtlInitializeCriticalSection", RtlInitializeCriticalSection);
     nc_kernel_impl(k, "RtlEnterCriticalSection", RtlEnterCriticalSection);
+    nc_kernel_impl(k, "ExInitializeReadWriteLock", ExInitializeReadWriteLock);
+    nc_kernel_impl(k, "ExAcquireReadWriteLockExclusive", ExAcquireReadWriteLockExclusive);
+    nc_kernel_impl(k, "ExAcquireReadWriteLockShared", ExAcquireReadWriteLockShared);
+    nc_kernel_impl(k, "ExReleaseReadWriteLock", ExReleaseReadWriteLock);
     nc_kernel_impl(k, "RtlLeaveCriticalSection", RtlLeaveCriticalSection);
     nc_kernel_impl(k, "RtlTryEnterCriticalSection", RtlTryEnterCriticalSection);
     nc_kernel_impl(k, "KeEnterCriticalRegion", KeCriticalRegion);

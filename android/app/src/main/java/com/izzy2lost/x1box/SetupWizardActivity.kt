@@ -26,7 +26,20 @@ class SetupWizardActivity : AppCompatActivity() {
 
     /* Xbox flash/BIOS dumps are 256 KB, 512 KB or 1 MB. */
     private val VALID_FLASH_SIZE_BYTES = setOf(262144L, 524288L, 1048576L)
+
+    /** Ask for xemu's files even though the global core is hakuX (a game set to xemu). */
+    const val EXTRA_REQUIRE_XEMU_FILES = "requireXemuFiles"
+
+    /** Change one file from Settings: only this step's page, Done to go back. */
+    const val EXTRA_EDIT_STEP = "editStep"
+    const val STEP_MCPX = 0
+    const val STEP_FLASH = 1
+    const val STEP_HDD = 2
+    const val STEP_GAMES_FOLDER = 3
   }
+
+  /** The step Settings opened the wizard on, or -1 for the whole setup. */
+  private var editStep = -1
 
   private data class FileFingerprint(
     val displayName: String,
@@ -62,6 +75,8 @@ class SetupWizardActivity : AppCompatActivity() {
   private var hddPath: String? = null
   private var currentStep = 0
   private var isCopying = false
+  /* The MCPX, flash and hard disk steps are only for xemu: with the hakuX core they can be skipped. */
+  private var requireXemuFiles = true
 
   private val mcpxExts = setOf("bin", "rom", "img")
   private val flashExts = setOf("bin", "rom", "img")
@@ -165,9 +180,13 @@ class SetupWizardActivity : AppCompatActivity() {
     hddUri = prefs.getString("hddUri", null)?.let(Uri::parse)
     gamesFolderUri = prefs.getString("gamesFolderUri", null)?.let(Uri::parse)
 
-    val coreReady = isFileReady(mcpxPath) && isFileReady(flashPath) && isFileReady(hddPath)
+    requireXemuFiles = intent.getBooleanExtra(EXTRA_REQUIRE_XEMU_FILES, false) ||
+      HakuxLaunch.globalCore(prefs) == HakuxLaunch.CORE_XEMU
+    val coreReady =
+      !requireXemuFiles || isFileReady(mcpxPath) && isFileReady(flashPath) && isFileReady(hddPath)
     val gamesFolderReady = hasGamesFolderReady()
-    if (prefs.getBoolean("setup_complete", false) && coreReady && gamesFolderReady) {
+    editStep = intent.getIntExtra(EXTRA_EDIT_STEP, -1)
+    if (editStep < 0 && prefs.getBoolean("setup_complete", false) && coreReady && gamesFolderReady) {
       goToLibrary()
       return
     }
@@ -183,6 +202,10 @@ class SetupWizardActivity : AppCompatActivity() {
       if (target > 0) {
         setupCard.minimumHeight = target
       }
+    }
+
+    if (!requireXemuFiles) {
+      findViewById<TextView>(R.id.setup_subtitle).setText(R.string.setup_subtitle_hakux)
     }
 
     pageMcpx = findViewById(R.id.page_mcpx)
@@ -214,7 +237,9 @@ class SetupWizardActivity : AppCompatActivity() {
 
     btnBack.setOnClickListener { showStep(currentStep - 1) }
     btnNext.setOnClickListener {
-      if (currentStep < pages.size - 1) {
+      if (editStep >= 0) {
+        finish()
+      } else if (currentStep < pages.size - 1) {
         showStep(currentStep + 1)
       } else {
         finishSetup()
@@ -225,7 +250,7 @@ class SetupWizardActivity : AppCompatActivity() {
       this,
       object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() {
-          if (currentStep > 0) {
+          if (currentStep > 0 && editStep < 0) {
             showStep(currentStep - 1)
           } else {
             finish()
@@ -239,6 +264,11 @@ class SetupWizardActivity : AppCompatActivity() {
     updateHddSelection()
     updateDiscSelection()
 
+    if (editStep >= 0) {
+      indicators.forEach { it.visibility = View.GONE }
+      showStep(editStep)
+      return
+    }
     val startStep = if (coreReady && !gamesFolderReady) pages.size - 1 else 0
     showStep(startStep)
   }
@@ -263,9 +293,27 @@ class SetupWizardActivity : AppCompatActivity() {
   }
 
   private fun updateButtons() {
+    if (editStep >= 0) {
+      btnBack.visibility = View.INVISIBLE
+      btnNext.text = getString(R.string.setup_done)
+      btnNext.isEnabled = !isCopying
+      return
+    }
     btnBack.visibility = if (currentStep == 0) View.INVISIBLE else View.VISIBLE
-    btnNext.text =
-      getString(if (currentStep == pages.size - 1) R.string.setup_finish else R.string.setup_next)
+    val stepFile = when (currentStep) {
+      0 -> mcpxPath
+      1 -> flashPath
+      2 -> hddPath
+      else -> null
+    }
+    val skipping = currentStep < pages.size - 1 && !isFileReady(stepFile)
+    btnNext.text = getString(
+      when {
+        currentStep == pages.size - 1 -> R.string.setup_finish
+        skipping && !requireXemuFiles -> R.string.setup_skip
+        else -> R.string.setup_next
+      }
+    )
     if (isCopying) {
       btnNext.isEnabled = false
       btnBack.isEnabled = false
@@ -274,10 +322,8 @@ class SetupWizardActivity : AppCompatActivity() {
     btnBack.isEnabled = true
     btnNext.isEnabled =
       when (currentStep) {
-        0 -> isFileReady(mcpxPath)
-        1 -> isFileReady(flashPath)
-        2 -> isFileReady(hddPath)
-        else -> hasGamesFolderReady()
+        pages.size - 1 -> hasGamesFolderReady()
+        else -> !skipping || !requireXemuFiles
       }
   }
 

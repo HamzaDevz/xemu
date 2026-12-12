@@ -907,7 +907,8 @@ static void StartSystemLink(JNIEnv* env, jobject activity,
   xemu_lan::Config lan;
   lan.mode = xemu_lan::ParseMode(GetPrefString(env, activity, "setting_lan_mode"));
   if (lan.mode == xemu_lan::Mode::Off) return;
-  lan.host_addr = GetPrefString(env, activity, "setting_lan_host");
+  lan.host_addr = GetPrefString(env, activity,
+                                lan.mode == xemu_lan::Mode::Kai ? "setting_kai_host" : "setting_lan_host");
   char model[PROP_VALUE_MAX] = {};
   __system_property_get("ro.product.model", model);
   lan.name = model[0] ? model : "Android";
@@ -915,7 +916,8 @@ static void StartSystemLink(JNIEnv* env, jobject activity,
   if (xemu_lan::Start(lan, &ds->lan_bind, &ds->lan_remote)) {
     __android_log_print(ANDROID_LOG_INFO, kLogTag,
                         "System Link relay up (%s), QEMU %s -> %s",
-                        lan.mode == xemu_lan::Mode::Host ? "host" : "join",
+                        lan.mode == xemu_lan::Mode::Host ? "host"
+                        : lan.mode == xemu_lan::Mode::Kai ? "XLink Kai" : "join",
                         ds->lan_bind.c_str(), ds->lan_remote.c_str());
   } else {
     LogError("System Link relay failed to start; keeping the normal network setting");
@@ -973,6 +975,10 @@ static SetupFiles SyncSetupFiles() {
   const std::string flashPath = GetPrefString(env, activity, "flashPath");
   const std::string hddPath = GetPrefString(env, activity, "hddPath");
   const std::string dvdPath = GetPrefString(env, activity, "dvdPath");
+  // A Chihiro game is a folder of its files with boot.id at the top (the
+  // library unpacks .bin images into one): the machine follows the game,
+  // a Chihiro with 128 MiB and the Chihiro BIOS, else an Xbox.
+  const bool chihiroGame = !dvdPath.empty() && FileExists(dvdPath + "/boot.id");
   const std::string mcpxUri = GetPrefString(env, activity, "mcpxUri");
   const std::string flashUri = GetPrefString(env, activity, "flashUri");
   const std::string hddUri = GetPrefString(env, activity, "hddUri");
@@ -1000,10 +1006,19 @@ static SetupFiles SyncSetupFiles() {
       LogError("Failed to sync MCPX ROM");
     }
   }
-  if (!flashPath.empty() && FileExists(flashPath)) {
+  if (chihiroGame) {
+    // Beside the media board ROM, which chihiro.c looks for next to the BIOS.
+    const std::string chihiroBios = base + "/chihiro_bios.bin";
+    if (FileExists(chihiroBios)) {
+      out.flash = chihiroBios;
+      LogInfo("Chihiro game: the Chihiro BIOS");
+    } else {
+      LogError("Chihiro game but no Chihiro BIOS installed");
+    }
+  } else if (!flashPath.empty() && FileExists(flashPath)) {
     out.flash = flashPath;
   }
-  if (out.flash.empty() && !flashUri.empty()) {
+  if (out.flash.empty() && !chihiroGame && !flashUri.empty()) {
     out.flash = base + "/flash.bin";
     if (FileExists(out.flash)) {
       LogInfo("Flash ROM already in app storage, skipping copy");
@@ -1052,7 +1067,7 @@ static SetupFiles SyncSetupFiles() {
     // In Chihiro mode the disc is attached as an IDE disk rather than a
     // CD-ROM, so QEMU may want to write to it. Open a second, writable
     // descriptor for the same fdset when the provider allows it.
-    if (GetPrefBool(env, activity, "setting_chihiro", false)) {
+    if (chihiroGame) {
       g_dvd_fd_rw = OpenUriAsNativeFd(env, activity, dvdUri, "rw");
       if (g_dvd_fd_rw >= 0) {
         g_dvd_fd_readonly = false;
@@ -1100,7 +1115,7 @@ static SetupFiles SyncSetupFiles() {
       env, activity, "setting_surface_scale",
       GetPrefInt(env, activity, "surface_scale", 1));
   if (ds.surface_scale < 1) ds.surface_scale = 1;
-  if (ds.surface_scale > 4) ds.surface_scale = 4;
+  if (ds.surface_scale > 6) ds.surface_scale = 6;
   ds.vsync = GetPrefBool(
       env, activity, "setting_vsync",
       GetPrefBool(env, activity, "vsync", false));
@@ -1116,7 +1131,7 @@ static SetupFiles SyncSetupFiles() {
   StartSystemLink(env, activity, !dvdPath.empty() ? dvdPath : dvdUri, &ds);
   ds.mem_limit_mib = GetPrefInt(env, activity, "setting_system_memory_mib",
                                  GetPrefInt(env, activity, "sys_mem_mib", 64));
-  ds.chihiro = GetPrefBool(env, activity, "setting_chihiro", false);
+  ds.chihiro = chihiroGame;
   {
     std::string ctl = GetPrefString(env, activity, "setting_chihiro_controls");
     ds.chihiro_controls = (ctl == "driving") ? "driving" : "gun";
@@ -1228,12 +1243,20 @@ static SetupFiles SyncSetupFiles() {
   } else if (displayMode == 2) {
     ds.aspect_ratio = "16:9";
     xemu_android_set_display_mode_setting(2);
+  } else if (displayMode == 3) {
+    ds.aspect_ratio = "auto";
+    xemu_android_set_display_mode_setting(3);
   } else if (displayMode == 0) {
     ds.aspect_ratio = "fit";
     xemu_android_set_display_mode_setting(0);
   } else {
     std::string arPref = GetPrefString(env, activity, "aspect_ratio");
-    if (!arPref.empty()) ds.aspect_ratio = arPref;
+    if (!arPref.empty()) {
+      ds.aspect_ratio = arPref;
+    } else {
+      ds.aspect_ratio = "auto";
+      xemu_android_set_display_mode_setting(3);
+    }
   }
 
   WriteConfigToml(out.config_path, out.mcpx, out.flash, out.hdd, out.dvd, out.eeprom, tbSize, ds);

@@ -9,10 +9,12 @@
 #include "native/core/mods.h"
 #include "native/state/save.h"
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define MAIN_STACK_SIZE (256u * 1024u)
@@ -20,11 +22,17 @@
 static NcThread *g_boot;
 static bool g_relaunch;
 static char g_loadstate[512];   /* boot into this savestate (nc_core_set_loadstate) */
+static char g_boot_xbe[512];    /* an XBE on the hard disk to boot (nc_core_set_boot_xbe) */
 static bool g_loaded;
 
 void nc_core_set_relaunch(bool on)
 {
     g_relaunch = on;
+}
+
+void nc_core_set_boot_xbe(const char *path)
+{
+    snprintf(g_boot_xbe, sizeof(g_boot_xbe), "%s", path ? path : "");
 }
 
 void nc_core_set_loadstate(const char *path)
@@ -40,13 +48,54 @@ static bool boot_failed(const char *why)
     return false;
 }
 
+/* A hard-disk folder's files over the disc at prefix (the folder an XBE
+ * launched from the hard disk sees as D:); their count. */
+static unsigned overlay_folder(NcDisc *disc, const char *host, const char *prefix)
+{
+    DIR *d = opendir(host);
+    unsigned n = 0;
+    struct dirent *de;
+    while (d && (de = readdir(d))) {
+        if (de->d_name[0] == '.') {
+            continue;
+        }
+        char h[512], p[512];
+        snprintf(h, sizeof(h), "%s/%s", host, de->d_name);
+        snprintf(p, sizeof(p), "%s\\%s", prefix, de->d_name);
+        struct stat st;
+        if (stat(h, &st) != 0) {
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            n += overlay_folder(disc, h, p);
+        } else if (nc_disc_overlay_file(disc, p, h)) {
+            n++;
+        }
+    }
+    if (d) {
+        closedir(d);
+    }
+    return n;
+}
+
+/* The game's file is the problem, not the core (NC_FATAL_DISC). */
+static bool disc_failed(const char *why)
+{
+    nc_hle_set_fatal(NC_FATAL_DISC, why);
+    return false;
+}
+
 bool nc_core_boot(NcCore *c, int disc_fd)
 {
     memset(c, 0, sizeof(*c));
     c->disc.fd = -1;
     /* NC_RAM_MB=128 (debug kit size): a dev switch for memory investigations. */
     const char *mb = getenv("NC_RAM_MB");
-    const uint32_t ram = mb && atoi(mb) == 128 ? 128u << 20 : NC_RAM_RETAIL;
+    /* A Chihiro has 128 MiB too. */
+    const uint32_t ram = (mb && atoi(mb) == 128) || nc_chihiro_enabled() ? 128u << 20 : NC_RAM_RETAIL;
+    /* a savestate's kernel objects are where its boot made them (KERN v3
+     * moved the pool's first range) */
+    nc_kernel_pool_for(g_loadstate[0] ? nc_kern_state_kprocess(g_loadstate) : 0);
     if (!nc_vm_init(&c->vm, ram) || !nc_kernel_init(&c->kernel, &c->vm)) {
         return boot_failed("The emulated console couldn't be set up.");
     }
@@ -58,33 +107,31 @@ bool nc_core_boot(NcCore *c, int disc_fd)
     nc_dev_apu_init(&c->vm); /* before the catch-all, which would claim its window */
     nc_dev_ohci_init(&c->vm);
     nc_dev_aci_init(&c->vm);
+    nc_dev_nvnet_init(&c->vm);          /* before the catch-all too */
     nc_dev_misc_init();
     if (disc_fd < 0) {
-        return boot_failed("The game's file can't be opened.");
+        return disc_failed("The game's file can't be opened.");
     }
     if (!nc_disc_open(&c->disc, disc_fd)) {
         close(disc_fd);
-        return boot_failed("The game's file isn't an Xbox disc image.");
+        return disc_failed("The game's file isn't an Xbox disc image.");
     }
-    nc_mods_install(&c->disc);          /* the mods' files and XBE patches, the cheats */
-    /* A relaunch (XLaunchNewImage, NativeCoreActivity starts the core again):
-     * the XBE the saved launch data page names, and the page for the title. */
+    /* What boots: the disc's default.xbe; a relaunch's XBE (XLaunchNewImage,
+     * NativeCoreActivity starts the core again) and the page for the title;
+     * a savestate's XBE; or an XBE on the hard disk the activity asked for
+     * (the dashboard). One on the hard disk sees its folder as D:, so the
+     * folder's files go over the disc's root before the overlay is sealed. */
     static uint8_t page[NC_LAUNCH_PAGE];
     bool have_page = false;
     char xbe_path[NC_LAUNCH_PAGE] = "\\default.xbe";
+    char hdd_path[NC_LAUNCH_PAGE] = "";         /* the hard disk's XBE, whole */
+    NcStateInfo info;
     if (g_loadstate[0]) {
-        /* a savestate: the XBE it was running (a relaunched title's own) */
-        NcStateInfo info;
-        static const char cd[] = "\\Device\\CdRom0";
         if (!nc_state_read_info(g_loadstate, &info)) {
             nc_hle_set_fatal(NC_FATAL_STATE, "the savestate can't be read");
             return false;
         }
-        if (!strncasecmp(info.xbe_path, cd, sizeof(cd) - 1) && info.xbe_path[sizeof(cd) - 1] == '\\') {
-            snprintf(xbe_path, sizeof(xbe_path), "%s", info.xbe_path + sizeof(cd) - 1);
-            snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "%s", info.xbe_path);
-        }
-        nc_log("hakuX-native-frontier", "savestate: booting %s for %s", xbe_path, g_loadstate);
+        snprintf(hdd_path, sizeof(hdd_path), "%s", info.xbe_path);
     } else if (g_relaunch) {
         char file[512];
         nc_kernel_relaunch_file(file, sizeof(file));
@@ -94,6 +141,72 @@ bool nc_core_boot(NcCore *c, int disc_fd)
             fclose(fp);
             unlink(file);
         }
+        if (have_page) {
+            nc_kernel_launch_path(page, hdd_path, sizeof(hdd_path));
+        }
+    } else if (g_boot_xbe[0]) {
+        snprintf(hdd_path, sizeof(hdd_path), "%s", g_boot_xbe);
+    }
+    int part;
+    char dir[NC_LAUNCH_PAGE], name[NC_LAUNCH_PAGE];
+    const bool hdd = nc_kernel_hdd_path(hdd_path, &part, dir, sizeof(dir), name, sizeof(name));
+    if (hdd) {
+        char rel[NC_LAUNCH_PAGE * 2], host[512];
+        snprintf(rel, sizeof(rel), "%s%s%s", dir, *dir ? "\\" : "", name);
+        if (nc_io_host_path(part, rel, host, sizeof(host)) != 1) {
+            nc_log("hakuX-native-frontier", "boot: Partition%d\\%s isn't on the hard disk", part, rel);
+            if (!strcasecmp(name, "xboxdash.xbe")) {
+                /* the dialog without "try in xemu" (no game to try) */
+                return disc_failed("This needs the Xbox dashboard, which hakuX doesn't have yet. Import yours in "
+                                   "Settings, under Insignia: Import Dashboard.");
+            }
+            char why[NC_LAUNCH_PAGE * 2 + 64];
+            snprintf(why, sizeof(why), "%s isn't on the hard disk.", rel);
+            return boot_failed(why);
+        }
+        /* A Chihiro game's D: is its whole filesystem, where boot.id is; its
+         * XBE can sit in a folder of it (Maximum Tune: \A\V307.xbe, the data
+         * in \Data). */
+        size_t root = strlen(dir);
+        if (nc_chihiro_enabled()) {
+            for (size_t at = root; at > 0;) {
+                char id[NC_LAUNCH_PAGE + 16];
+                snprintf(id, sizeof(id), "%.*s\\boot.id", (int)at, dir);
+                if (nc_io_host_path(part, id, host, sizeof(host)) == 1) {
+                    root = at;
+                    break;
+                }
+                while (at > 0 && dir[at - 1] != '\\') {
+                    at--;
+                }
+                at = at > 0 ? at - 1 : 0;
+            }
+        }
+        if (root) {
+            char top[NC_LAUNCH_PAGE];
+            snprintf(top, sizeof(top), "%.*s", (int)root, dir);
+            nc_io_host_path(part, top, host, sizeof(host));
+        } else {
+            snprintf(host, sizeof(host), "%s/Partition%d", nc_io_hdd_root(), part);
+        }
+        const unsigned n = overlay_folder(&c->disc, host, "");
+        snprintf(xbe_path, sizeof(xbe_path), "%s%s\\%s", dir[root] ? "\\" : "", dir[root] ? dir + root + 1 : "", name);
+        snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "\\Device\\Harddisk0\\Partition%d\\%s", part,
+                 rel);
+        nc_log("hakuX-native-frontier", "boot: %s from the hard disk (%u files of %s as D:)", c->kernel.image_path,
+               n, host);
+    }
+    nc_mods_install(&c->disc);          /* the mods' files and XBE patches, the cheats */
+    nc_disc_overlay_seal(&c->disc);     /* sealed by the mods, or for the hard disk's files */
+    static const char cd[] = "\\Device\\CdRom0";
+    if (g_loadstate[0]) {
+        /* a savestate: the XBE it was running (a relaunched title's own) */
+        if (!hdd && !strncasecmp(info.xbe_path, cd, sizeof(cd) - 1) && info.xbe_path[sizeof(cd) - 1] == '\\') {
+            snprintf(xbe_path, sizeof(xbe_path), "%s", info.xbe_path + sizeof(cd) - 1);
+            snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "%s", info.xbe_path);
+        }
+        nc_log("hakuX-native-frontier", "savestate: booting %s for %s", xbe_path, g_loadstate);
+    } else if (g_relaunch && !hdd) {
         if (have_page && nc_kernel_launch_xbe(page, xbe_path, sizeof(xbe_path))) {
             snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "\\Device\\CdRom0%s", xbe_path);
             nc_log("hakuX-native-frontier", "relaunch: %s (launch type %u)", c->kernel.image_path,
@@ -103,6 +216,21 @@ bool nc_core_boot(NcCore *c, int disc_fd)
             have_page = false;
             snprintf(xbe_path, sizeof(xbe_path), "%s", "\\default.xbe");
         }
+    }
+    if (nc_chihiro_enabled()) {
+        /* A Chihiro game on a disc (an image repacked as an Xbox disc, its
+         * XBE renamed default.xbe): the cabinet by the XBE its boot.id names */
+        char game[NC_LAUNCH_PAGE];
+        snprintf(game, sizeof(game), "%s", xbe_path);
+        NcDiscFile id;
+        char named[0x20] = "";
+        if (!hdd && nc_disc_find(&c->disc, "\\boot.id", &id) && id.size >= 0xC0 &&
+            nc_disc_read(&c->disc, &id, 0xA0, named, sizeof(named) - 1) && named[0]) {
+            snprintf(game, sizeof(game), "%s", named);
+            nc_log("hakuX-native-frontier", "Chihiro disc: boot.id names %s", named);
+        }
+        nc_chihiro_set_game(game);      /* the cabinet it was made for */
+        nc_chihiro_set_kernel(&c->kernel);
     }
     if (!nc_xbe_load(&c->vm, &c->disc, xbe_path, &c->kernel, &c->xbe)) {
         char why[256];
@@ -154,6 +282,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
             nc_hle_set_fatal(NC_FATAL_STATE, why);
             return false;
         }
+        nc_kernel_loaded_fixups(&c->kernel);
         nc_mods_after_load(&c->kernel, c->kernel.image_path);
         g_loaded = true;
     }
@@ -212,7 +341,7 @@ static bool fault_report(NcCore *c, uintptr_t pc, uint64_t va, const char *what)
 }
 
 /* bumped from the fault handlers of any thread (atomically), read by the stats */
-uint64_t g_nc_faults_callret, g_nc_faults_dirty, g_nc_faults_mmio;
+uint64_t g_nc_faults_callret, g_nc_faults_dirty, g_nc_faults_mmio, g_nc_faults_unaligned;
 
 static struct {
     uint32_t eip, n;
@@ -280,6 +409,15 @@ bool nc_core_fault(NcCore *c, int sig, siginfo_t *info, void *ucontext)
         return false;
     }
     const uintptr_t pc = ((ucontext_t *)ucontext)->uc_mcontext.pc;
+    if (sig == SIGBUS && nc_cpu_unaligned_fault(c->cpu, info->si_code, ucontext)) {
+        /* Doom 3 keeps a critical section at 0x00BFD88E: RtlEnterCriticalSection's
+         * lock inc of its LockCount (0x00BFD89E) took the core down */
+        if (__atomic_fetch_add(&g_nc_faults_unaligned, 1, __ATOMIC_RELAXED) < 4) {
+            nc_log("hakuX-native", "unaligned atomic at guest %08llx, eip %08x",
+                   (unsigned long long)nc_vm_guest_of(&c->vm, info->si_addr), nc_cpu_guest_eip_at(c->cpu, pc));
+        }
+        return true;
+    }
     if (nc_cpu_callret_fault(c->cpu, (uintptr_t)info->si_addr, ucontext)) {
         __atomic_fetch_add(&g_nc_faults_callret, 1, __ATOMIC_RELAXED);
         return true;
@@ -353,6 +491,48 @@ bool nc_core_fault(NcCore *c, int sig, siginfo_t *info, void *ucontext)
                nc_frame_eip(f));
     }
     if (!nc_kernel_page_fault(&c->kernel, f, (uint32_t)va, nc_cpu_fault_is_write(ucontext))) {
+        /* the guest's state for the report: its registers, the code at EIP and the stack top */
+        const uint32_t eip = nc_frame_eip(f);
+        nc_log("hakuX-native-frontier", "guest fault at %08x: eip %08x eax %08x ecx %08x edx %08x ebx %08x esp %08x "
+               "ebp %08x esi %08x edi %08x", (uint32_t)va, eip, nc_frame_gpr(f, NC_EAX), nc_frame_gpr(f, NC_ECX),
+               nc_frame_gpr(f, NC_EDX), nc_frame_gpr(f, NC_EBX), nc_frame_gpr(f, NC_ESP), nc_frame_gpr(f, NC_EBP),
+               nc_frame_gpr(f, NC_ESI), nc_frame_gpr(f, NC_EDI));
+        for (int part = 0; part < 2; part++) {
+            const uint32_t at = part ? nc_frame_gpr(f, NC_ESP) : eip - 32;
+            char hex[3 * 64 + 1];
+            int n = 0;
+            for (uint32_t i = 0; i < 64 && nc_vm_phys(&c->vm, at + i) != UINT32_MAX; i++) {
+                n += snprintf(hex + n, sizeof(hex) - (size_t)n, "%02x%s", *(const uint8_t *)nc_vm_host(&c->vm, at + i),
+                              i % 4 == 3 ? " " : "");
+            }
+            hex[n] = 0;
+            nc_log("hakuX-native-frontier", "guest fault: %s at %08x: %s", part ? "stack" : "code from eip-32", at,
+                   hex);
+        }
+        /* debug: NC_FAULT_DUMP=<file> writes the guest's low 8 MiB (the XBE image), unmapped pages as zeros */
+        const char *dump = getenv("NC_FAULT_DUMP");
+        FILE *df = dump ? fopen(dump, "wb") : NULL;
+        if (df) {
+            static uint8_t zero[NC_PAGE];
+            for (uint32_t p = 0; p < 0x800000; p += NC_PAGE) {
+                fwrite(nc_vm_phys(&c->vm, p) != UINT32_MAX ? nc_vm_host(&c->vm, p) : zero, 1, NC_PAGE, df);
+            }
+            fclose(df);
+            nc_log("hakuX-native-frontier", "guest fault: low memory written to %s", dump);
+        }
+        /* debug: NC_FAULT_DUMP_RAM=<file> writes all of RAM by physical address (the
+         * contiguous window), for what a corrupted heap held */
+        const char *ram = getenv("NC_FAULT_DUMP_RAM");
+        FILE *rf = ram ? fopen(ram, "wb") : NULL;
+        if (rf) {
+            static uint8_t zero[NC_PAGE];
+            for (uint32_t p = 0; p < c->vm.ram_size; p += NC_PAGE) {
+                const uint32_t v = NC_CONTIG_WINDOW + p;
+                fwrite(nc_vm_phys(&c->vm, v) != UINT32_MAX ? nc_vm_host(&c->vm, v) : zero, 1, NC_PAGE, rf);
+            }
+            fclose(rf);
+            nc_log("hakuX-native-frontier", "guest fault: RAM written to %s", ram);
+        }
         return fault_report(c, pc, va, "the title doesn't handle it");
     }
     nc_cpu_fault_resume(c->cpu, ucontext);

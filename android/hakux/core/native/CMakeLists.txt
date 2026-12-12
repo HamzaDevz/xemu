@@ -46,6 +46,9 @@ add_library(hakux_native STATIC
   dev/xid.c
   dev/ohci.c
   dev/aci.c
+  dev/nvnet.c
+  dev/chihiro.c
+  dev/mediaboard.c
   kernel/kernel.c
   kernel/pool.c
   kernel/ob.c
@@ -73,11 +76,39 @@ add_library(hakux_native STATIC
   "${NC_REPO}/hw/xbox/hle/core/xbe.c"
 )
 target_include_directories(hakux_native PUBLIC "${NC_REPO}")
+
+# The Chihiro baseboard (dev/chihiro.c): xemu's 8051, AN2131, JVS, drive
+# board and CRP-1231 card reader models, next to the core in the x1box tree
+# (hw/xbox/chihiro), built unchanged against native/chihiro/shim.
+set(NC_CHIHIRO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../hw/xbox/chihiro" CACHE PATH "xemu's hw/xbox/chihiro")
+add_library(hakux_chihiro STATIC
+  "${NC_CHIHIRO_DIR}/chihiro-8051.c"
+  "${NC_CHIHIRO_DIR}/chihiro-an2131.c"
+  "${NC_CHIHIRO_DIR}/chihiro-jvs.c"
+  "${NC_CHIHIRO_DIR}/chihiro-driveboard-sega838.c"
+  "${NC_CHIHIRO_DIR}/chihiro-driveboard-v257.c"
+  "${NC_CHIHIRO_DIR}/chihiro-cardreader-crp1231.c"
+)
+target_include_directories(hakux_chihiro PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/chihiro/shim" "${NC_CHIHIRO_DIR}")
+target_compile_options(hakux_chihiro PRIVATE -w)
+target_link_libraries(hakux_native PRIVATE hakux_chihiro)
+target_link_libraries(hakux_chihiro PRIVATE hakux_native)
 # xxhash (single header, FEX's copy): the savestates' blob store (state/cache.c)
 target_include_directories(hakux_native PRIVATE "${HAKUX_FEX_DIR}/External/xxhash")
 # The HLE layer's pure modules build without QEMU in this mode.
 target_compile_definitions(hakux_native PRIVATE HLE_HOST_TEST)
 target_link_libraries(hakux_native PUBLIC nc_fex hakux_hle hakux_apu log z)
+
+# CHD disc images (core/xdvdfs.c): the app's reader over libchdr, the one
+# xemu's "chd" block driver uses (android/app/src/main/cpp/x1box_chd.c).
+set(NC_CHD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../app/src/main/cpp" CACHE PATH "x1box_chd.c's folder")
+set(WITH_SYSTEM_ZLIB ON CACHE BOOL "" FORCE)
+set(CHDR_WANT_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${NC_DEPS}/libchdr" libchdr EXCLUDE_FROM_ALL)
+target_sources(hakux_native PRIVATE "${NC_CHD_DIR}/x1box_chd.c")
+target_include_directories(hakux_native PRIVATE "${NC_CHD_DIR}")
+target_link_libraries(hakux_native PRIVATE chdr-static)
 target_compile_options(hakux_native PRIVATE -Wall -Wno-unused-parameter)
 
 add_executable(xboxrun run/xboxrun.c run/capture.c)

@@ -43,10 +43,12 @@ typedef struct Contig {
     uint32_t va, size;
     uint32_t ra;    /* the caller's return address (who holds the memory) */
     uint32_t slack; /* free pages above it it took (contig_alloc), freed with it */
+    uint32_t protect; /* its ProtectionType (0: PAGE_READWRITE), MmQueryAddressProtect's answer */
 } Contig;
 
 static Contig g_contig[MAX_CONTIG];
 static unsigned g_ncontig;
+static uint32_t contig_protect(uint32_t va);
 static uint32_t g_gpu_instance_end;
 
 void nc_mm_usage(NcKernel *k, uint32_t *contig_bytes, uint32_t *virtual_bytes, unsigned *contig_blocks)
@@ -194,8 +196,21 @@ static uint32_t find_free(uint32_t size, bool top_down)
     return 0;
 }
 
+/* All or nothing, as the kernel's: it checks the available pages first. A
+ * commit that ran out partway kept what it had mapped, and a title retrying
+ * one it can't have lost that much RAM each time (Jedi Academy's heap retries
+ * a 516 KiB commit the console refuses too: it drained the last free pages,
+ * and the level's movie and loader thread found none). Any free page backs a
+ * page of the run, so enough free pages means it can't fail. */
 static bool commit(NcKernel *k, uint32_t va, uint32_t size, bool zero)
 {
+    uint32_t need = 0;
+    for (uint32_t p = va; p < va + size; p += NC_PAGE) {
+        need += nc_vm_phys(k->vm, p) == UINT32_MAX ? NC_PAGE : 0;
+    }
+    if (need > nc_vm_free_bytes(k->vm)) {
+        return false;
+    }
     for (uint32_t p = va; p < va + size;) {
         if (nc_vm_phys(k->vm, p) != UINT32_MAX) {
             p += NC_PAGE;
@@ -395,7 +410,24 @@ static uint64_t NtQueryVirtualMemory(NcKernel *k, NcFrame *f, const uint32_t *a)
     const uint32_t mbi = a[1];
     Region *r = region_at(va);
     uint32_t info[7] = {va, 0, 0, 0, MEM_FREE, PAGE_NOACCESS, 0};
-    if (!r) {
+    if (va >= NC_CONTIG_WINDOW) {
+        /* A system address (contiguous memory, a kernel stack): the kernel walks its
+         * page tables, committed read-write while they map, invalid otherwise.
+         * Ultimate Spider-Man asks about its contiguous heap, and crashed on "free". */
+        if (nc_vm_phys(k->vm, va) == UINT32_MAX) {
+            return NC_STATUS_INVALID_PARAMETER;
+        }
+        uint32_t end = va;
+        while (end + NC_PAGE > end && nc_vm_phys(k->vm, end) != UINT32_MAX) {
+            end += NC_PAGE;
+        }
+        info[1] = va;
+        info[2] = contig_protect(va);
+        info[3] = end - va;
+        info[4] = MEM_COMMIT;
+        info[5] = info[2];
+        info[6] = MEM_PRIVATE;
+    } else if (!r) {
         uint32_t end = USER_HI;
         for (unsigned i = 0; i < g_nregions; i++) {
             if (g_regions[i].base > va && g_regions[i].base < end) {
@@ -451,8 +483,8 @@ static void log_splitters(NcKernel *k)
             }
             if (!strcmp(what, "kernel") && vm->rmap[p]) {
                 const Region *r = region_at(vm->rmap[p]);
-                /* pinned (MmLockUnlockBufferPages) or write-protected for dirty
-                 * tracking: compaction can't move it */
+                /* pinned (MmLockUnlockBufferPages): compaction can't move it;
+                 * write-protected for dirty tracking: it waits for the GPU */
                 snprintf(what, sizeof(what), "va %08x%s%s%s", vm->rmap[p],
                          r && r->image ? " image" : r ? "" : " (no region)", vm->pin[p] ? " pinned" : "",
                          vm->wp[p] ? " tracked" : "");
@@ -464,14 +496,83 @@ static void log_splitters(NcKernel *k)
     nc_log("hakuX-native", "%s", line);
 }
 
+/* What a used page is to compaction (vm.c movable): kind, and the contiguous
+ * block it belongs to (kind 'C'). */
+static char page_kind(NcVm *vm, uint32_t p, unsigned *block)
+{
+    if (!vm->page_used[p]) {
+        return '.';
+    }
+    const uint32_t pa = p * NC_PAGE;
+    for (unsigned i = 0; i < g_ncontig; i++) {
+        const uint32_t cpa = g_contig[i].va & ~NC_CONTIG_WINDOW;
+        if (pa >= cpa && pa - cpa < g_contig[i].size + g_contig[i].slack) {
+            *block = i;
+            return 'C';
+        }
+    }
+    const uint32_t va = vm->rmap[p];
+    if (!va || vm->pte[va / NC_PAGE] != (pa | NC_PTE_VALID)) {
+        return 'K';                     /* no user mapping: the kernel's, or the GPU's instance memory */
+    }
+    if (vm->pin[p]) {
+        return 'P';
+    }
+    return nc_vm_noaccess_has(vm, pa) ? 'N' : 'v';
+}
+
+/* Out-of-memory reports: all of RAM in runs of one kind, low to high, the
+ * ones that can't move named (contiguous blocks with their holder, the
+ * kernel's, pinned, without guest access 'N'): what stands in every window
+ * of the size asked for. */
+static void log_phys_map(NcKernel *k)
+{
+    NcVm *vm = k->vm;
+    const uint32_t pages = vm->ram_size / NC_PAGE;
+    char line[760];
+    int n = snprintf(line, sizeof(line), "mm:   map:");
+    unsigned lines = 0;
+    for (uint32_t p = 0; p < pages && lines < 16;) {
+        /* a contiguous run: the blocks of one holder */
+        unsigned block = 0, b2 = 0, blocks = 1;
+        const char kind = page_kind(vm, p, &block);
+        uint32_t q = p + 1;
+        for (unsigned prev = block; q < pages && page_kind(vm, q, &b2) == kind &&
+                                    (kind != 'C' || g_contig[b2].ra == g_contig[block].ra); q++) {
+            blocks += kind == 'C' && b2 != prev;
+            prev = b2;
+        }
+        char what[64];
+        if (kind == 'C' && blocks > 1) {
+            snprintf(what, sizeof(what), "C%08x.. (%u blocks) by %08x", g_contig[block].va, blocks, g_contig[block].ra);
+        } else if (kind == 'C') {
+            snprintf(what, sizeof(what), "C%08x by %08x", g_contig[block].va, g_contig[block].ra);
+        } else if (kind == 'P' || kind == 'N') {
+            const Region *r = region_at(vm->rmap[p]);
+            snprintf(what, sizeof(what), "%c va %08x%s", kind, vm->rmap[p], r && r->image ? " image" : "");
+        } else {
+            snprintf(what, sizeof(what), "%c", kind);
+        }
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " %x+%uK=%s", p * NC_PAGE, (q - p) * (NC_PAGE >> 10), what);
+        if (n > (int)sizeof(line) - 80) {
+            nc_log("hakuX-native", "%s", line);
+            n = snprintf(line, sizeof(line), "mm:   map (%u):", ++lines);
+        }
+        p = q;
+    }
+    nc_log("hakuX-native", "%s", line);
+}
+
+
 static uint32_t contig_alloc(NcKernel *k, uint32_t size, uint32_t lo, uint32_t hi, uint32_t align,
-                             uint32_t ra)
+                             uint32_t ra, uint32_t protect)
 {
     size = nc_align_up(size ? size : 1, NC_PAGE);
     /* The top of RAM, virtual pages moved out of the way (vm.c), then the
      * window needing the fewest moves; neither when there are fewer free
      * pages than asked for. */
     uint32_t pa = UINT32_MAX, moved = 0;
+    static unsigned s_failed;           /* failures since the last success (reports below) */
     if (nc_vm_free_bytes(k->vm) >= size) {
         pa = nc_vm_alloc_phys_top(k->vm, size, lo, hi, align, &moved);
     }
@@ -491,8 +592,9 @@ static uint32_t contig_alloc(NcKernel *k, uint32_t size, uint32_t lo, uint32_t h
          * by asking for less and less (The Warriors: 46.5 MiB down to 38.5
          * in 4 KiB steps after its 18.5 MiB block, 2033 failures), and each
          * report scanned RAM twice and logged three lines: 35 s of its boot.
-         * The first 4 failures, then every power of two, are reported. */
-        static unsigned s_failed;
+         * The first 4 failures since a success, then every power of two, are
+         * reported: a run's own failure later (Amped 2's 1.4 MiB at a level's
+         * load, after ~2500 sizing its heap at boot) is reported whole. */
         const unsigned n = ++s_failed;
         if (n <= 4 || !(n & (n - 1))) {
             char runs[400];
@@ -500,10 +602,12 @@ static uint32_t contig_alloc(NcKernel *k, uint32_t size, uint32_t lo, uint32_t h
             nc_log("hakuX-native", "mm: contiguous allocation of %u KiB failed (#%u; free %u KiB:%s)", size >> 10, n,
                    nc_vm_free_bytes(k->vm) >> 10, runs);
             log_splitters(k);
+            log_phys_map(k);
             log_holders(k, "contiguous allocation failed");
         }
         return 0;
     }
+    s_failed = 0;
     memset(k->vm->ram + pa, 0, size);
     /* An aligned block below another leaves the pages its alignment skipped
      * free between them, and virtual memory takes the highest free pages:
@@ -520,7 +624,7 @@ static uint32_t contig_alloc(NcKernel *k, uint32_t size, uint32_t lo, uint32_t h
         slack += NC_PAGE;
     }
     const uint32_t va = NC_CONTIG_WINDOW | pa;
-    g_contig[g_ncontig++] = (Contig){va, size, ra, slack};
+    g_contig[g_ncontig++] = (Contig){va, size, ra, slack, protect == PAGE_READWRITE ? 0 : protect};
     return va;
 }
 
@@ -532,6 +636,24 @@ static Contig *contig_at(uint32_t va)
         }
     }
     return NULL;
+}
+
+/* The block holding va, not only starting at it. */
+static Contig *contig_holding(uint32_t va)
+{
+    for (unsigned i = 0; i < g_ncontig; i++) {
+        if (va - g_contig[i].va < g_contig[i].size) {
+            return &g_contig[i];
+        }
+    }
+    return NULL;
+}
+
+/* A system address's protection: its block's, read-write elsewhere. */
+static uint32_t contig_protect(uint32_t va)
+{
+    const Contig *c = contig_holding(va);
+    return c && c->protect ? c->protect : PAGE_READWRITE;
 }
 
 static void contig_free(NcKernel *k, uint32_t va, uint32_t ra)
@@ -564,21 +686,29 @@ uint32_t nc_mm_contig_free_callers(NcKernel *k, uint32_t lo, uint32_t hi)
 
 uint32_t nc_mm_contig_alloc(NcKernel *k, uint32_t size)
 {
-    return contig_alloc(k, size, 0, 0, NC_PAGE, 0);
+    return contig_alloc(k, size, 0, 0, NC_PAGE, 0, 0);
 }
 
 /* MmAllocateContiguousMemory(NumberOfBytes) */
 static uint64_t MmAllocateContiguousMemory(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    return contig_alloc(k, a[0], 0, 0, NC_PAGE, caller_of(k, f));
+    return contig_alloc(k, a[0], 0, 0, NC_PAGE, caller_of(k, f), 0);
 }
 
 /* MmAllocateContiguousMemoryEx(NumberOfBytes, LowestAcceptableAddress,
- *   HighestAcceptableAddress, Alignment, ProtectionType) */
+ *   HighestAcceptableAddress, Alignment, ProtectionType). The bounds are page
+ * frames, as the kernel's: the lowest address's page rounded up, the highest
+ * address's page the last one the block may take (all of it, past the
+ * address too). Fatal Frame II asks for 0x184E400 bytes in exactly
+ * 0x00D0B000..0x025593FF, its texture pool, and uses that memory whether it
+ * gets it or not: bounded by the address, the block's last page didn't fit,
+ * the call failed, and the title's disc loads went to pages the heap had
+ * (a heap block's header overwritten: a crash at boot; or a load's request:
+ * a hang before the title screen). */
 static uint64_t MmAllocateContiguousMemoryEx(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    uint32_t hi = a[2] >= k->vm->ram_size - 1 ? 0 : a[2] + 1;
-    return contig_alloc(k, a[0], a[1], hi, a[3] ? a[3] : NC_PAGE, caller_of(k, f));
+    uint32_t hi = a[2] >= k->vm->ram_size - 1 ? 0 : (a[2] | (NC_PAGE - 1)) + 1;
+    return contig_alloc(k, a[0], a[1], hi, a[3] ? a[3] : NC_PAGE, caller_of(k, f), a[4]);
 }
 
 /* MmFreeContiguousMemory(BaseAddress) */
@@ -591,7 +721,7 @@ static uint64_t MmFreeContiguousMemory(NcKernel *k, NcFrame *f, const uint32_t *
 /* MmAllocateSystemMemory(NumberOfBytes, Protect) */
 static uint64_t MmAllocateSystemMemory(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    return contig_alloc(k, a[0], 0, 0, NC_PAGE, caller_of(k, f));
+    return contig_alloc(k, a[0], 0, 0, NC_PAGE, caller_of(k, f), a[1]);
 }
 
 /* MmFreeSystemMemory(BaseAddress, NumberOfBytes) -> pages freed */
@@ -655,7 +785,7 @@ static uint64_t MmLockUnlockPhysicalPage(NcKernel *k, NcFrame *f, const uint32_t
     return 0;
 }
 
-/* MmSetAddressProtect, MmUnmapIoSpace: nothing to do. */
+/* MmUnmapIoSpace: nothing to do. */
 static uint64_t MmNothing(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     return 0;
@@ -773,7 +903,7 @@ uint32_t nc_mm_keep_restore(NcKernel *k)
             }
             continue;
         }
-        g_contig[g_ncontig++] = (Contig){va, size, 0, 0};
+        g_contig[g_ncontig++] = (Contig){va, size, 0, 0, 0};
         g_kept[g_nkept].va = va;
         g_kept[g_nkept++].len = len;
         nc_log("hakuX-native-mm", "kept memory %08x+%u restored", va, len);
@@ -793,25 +923,45 @@ unsigned nc_mm_kept(uint32_t *pa, uint32_t *len, unsigned max)
     return n;
 }
 
-/* MmQueryAddressProtect(VirtualAddress) */
+/* MmQueryAddressProtect(VirtualAddress): a contiguous block's ProtectionType.
+ * Ultimate Spider-Man's free() tells its XPhysicalAlloc blocks (PAGE_WRITECOMBINE)
+ * from its heap's by it; told read-write, it freed one into the heap and crashed. */
 static uint64_t MmQueryAddressProtect(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    return nc_vm_phys(k->vm, a[0]) == UINT32_MAX ? 0 : PAGE_READWRITE;
+    if (nc_vm_phys(k->vm, a[0]) == UINT32_MAX) {
+        return 0;
+    }
+    if (a[0] >= NC_CONTIG_WINDOW) {
+        return contig_protect(a[0]);
+    }
+    Region *r = region_at(a[0]);
+    return r ? r->protect : PAGE_READWRITE;
+}
+
+/* MmSetAddressProtect(BaseAddress, NumberOfBytes, NewProtect): a contiguous
+ * block's, for MmQueryAddressProtect. */
+static uint64_t MmSetAddressProtect(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    Contig *c = contig_holding(a[0]);
+    if (c) {
+        c->protect = a[2] == PAGE_READWRITE ? 0 : a[2];
+    }
+    return 0;
 }
 
 /* MmClaimGpuInstanceMemory(NumberOfBytes, NumberOfPaddingBytes): the GPU's
  * instance memory sits at the top of RAM below a 64 KiB pad; the result is
- * the end of that block. */
+ * the end of that block. The pad is kept from the start (nc_kernel_init). */
 static uint64_t MmClaimGpuInstanceMemory(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    const uint32_t pad = 0x10000;
+    const uint32_t pad = NC_GPU_INSTANCE_PAD;
     if (a[1]) {
         nc_vm_wr32(k->vm, a[1], pad);
     }
     if (!g_gpu_instance_end) {
         g_gpu_instance_end = k->vm->ram_size - pad;
         uint32_t size = nc_align_up(a[0], NC_PAGE);
-        nc_vm_claim_phys(k->vm, g_gpu_instance_end - size, size + pad);
+        nc_vm_claim_phys(k->vm, g_gpu_instance_end - size, size);
     }
     return NC_CONTIG_WINDOW | g_gpu_instance_end;
 }
@@ -889,7 +1039,7 @@ void nc_mm_register(NcKernel *k)
     nc_kernel_impl(k, "MmGetPhysicalAddress", MmGetPhysicalAddress);
     nc_kernel_impl(k, "MmIsAddressValid", MmIsAddressValid);
     nc_kernel_impl(k, "MmPersistContiguousMemory", MmPersistContiguousMemory);
-    nc_kernel_impl(k, "MmSetAddressProtect", MmNothing);
+    nc_kernel_impl(k, "MmSetAddressProtect", MmSetAddressProtect);
     nc_kernel_impl(k, "MmLockUnlockBufferPages", MmLockUnlockBufferPages);
     nc_kernel_impl(k, "MmLockUnlockPhysicalPage", MmLockUnlockPhysicalPage);
     nc_kernel_impl(k, "MmUnmapIoSpace", MmNothing);

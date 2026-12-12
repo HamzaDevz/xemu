@@ -108,6 +108,9 @@ typedef struct {
     uint8_t submix_headroom[NUM_MIXBINS];
     float sample_buf[NUM_SAMPLES_PER_FRAME][2];
     uint64_t voice_locked[4];
+    /* the frames in a row each voice was left out, the guest holding it
+     * (vp.c voice_take); not saved */
+    uint16_t held_frames[MCPX_HW_MAX_VOICES];
     ApuSpin voice_spinlocks[MCPX_HW_MAX_VOICES];
     ApuSpin fe_spin;   /* fe_method: the guest's methods against the VP's traps */
 
@@ -147,6 +150,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
  * all of them notified now, for a frame thread stopped for the guest that
  * waited their time (true when one was). */
 bool mcpx_apu_vp_off_pending(void);
+bool mcpx_apu_vp_withdraw_stale_idle_trap(MCPXAPUState *d);
 bool mcpx_apu_vp_off_notify_all(MCPXAPUState *d);
 void mcpx_apu_vp_reset(MCPXAPUState *d);
 void mcpx_apu_vp_refresh_voice_cache(MCPXAPUState *d, uint32_t new_base);

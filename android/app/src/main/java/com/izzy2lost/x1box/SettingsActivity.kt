@@ -126,6 +126,8 @@ class SettingsActivity : AppCompatActivity() {
     val bootNote: String?,
     val bootAliasCreated: Boolean,
     val retailBootReady: Boolean,
+    /** Into the hakuX core's hard disk folders (C: Partition2, E: Partition1), not hddFile. */
+    val hakux: Boolean = false,
   )
 
   private data class DashboardBootPreparation(
@@ -201,7 +203,7 @@ class SettingsActivity : AppCompatActivity() {
   private lateinit var driverStatusText: TextView
   private lateinit var gpuNotSupportedText: TextView
   private lateinit var btnInstallDriver: MaterialButton
-  private lateinit var switchChihiro: MaterialSwitch
+  private lateinit var tvChihiroBiosStatus: TextView
   private lateinit var switchChihiroWidescreen: MaterialSwitch
   private lateinit var tvChihiroMbRomStatus: TextView
   private lateinit var btnPickChihiroMbRom: MaterialButton
@@ -214,6 +216,8 @@ class SettingsActivity : AppCompatActivity() {
   private lateinit var inputLanHost: TextInputLayout
   private lateinit var editLanHost: TextInputEditText
   private lateinit var tvLanStatus: TextView
+  private lateinit var inputKaiHost: TextInputLayout
+  private lateinit var editKaiHost: TextInputEditText
   private lateinit var tvEepromStatus: TextView
   private lateinit var tvHddToolsStatus: TextView
   private lateinit var btnToggleAdvancedExperimental: MaterialButton
@@ -222,6 +226,7 @@ class SettingsActivity : AppCompatActivity() {
   private lateinit var btnPrepareInsignia: MaterialButton
   private lateinit var btnRegisterInsignia: MaterialButton
   private lateinit var btnImportDashboard: MaterialButton
+  private lateinit var toggleCore: MaterialButtonToggleGroup
   private lateinit var layoutAdvancedExperimentalContent: LinearLayout
   private lateinit var dropdownUiOrientation: AutoCompleteTextView
   private lateinit var dropdownGameOrientation: AutoCompleteTextView
@@ -255,8 +260,19 @@ class SettingsActivity : AppCompatActivity() {
   private val pickChihiroMbRom =
     registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
       uri ?: return@registerForActivityResult
-      persistUriPermission(uri)
-      installChihiroMbRom(uri)
+      if (!ChihiroFiles.installMbRom(this, uri)) {
+        Toast.makeText(this, R.string.settings_chihiro_mbrom_invalid, Toast.LENGTH_LONG).show()
+      }
+      refreshChihiroFileStatus()
+    }
+
+  private val pickChihiroBios =
+    registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+      uri ?: return@registerForActivityResult
+      if (!ChihiroFiles.installBios(this, uri)) {
+        Toast.makeText(this, R.string.settings_chihiro_bios_invalid, Toast.LENGTH_LONG).show()
+      }
+      refreshChihiroFileStatus()
     }
 
   private val pickChihiroFolder =
@@ -333,6 +349,65 @@ class SettingsActivity : AppCompatActivity() {
       exportManagedFiles(uri)
     }
 
+  /*
+   * No Save button: what is on screen is saved when the screen is left (back,
+   * a picker, the wizard). No game runs meanwhile (each core's process ends
+   * on the way back to the library), so the next launch has it all.
+   */
+  private var saveSettings: (() -> Unit)? = null
+  /* An import recreates the screen on the settings it wrote: not over them. */
+  private var skipSaveOnPause = false
+
+  override fun onPause() {
+    super.onPause()
+    if (skipSaveOnPause) {
+      skipSaveOnPause = false
+    } else {
+      saveSettings?.invoke()
+    }
+  }
+
+  override fun onResume() {
+    super.onResume()
+    bindFileRows()
+    refreshChihiroFileStatus()
+  }
+
+  /*
+   * The Files section: the games folder and the xemu core's files, each with
+   * what is set and Change, which opens that one step of the setup wizard
+   * (SetupWizardActivity.EXTRA_EDIT_STEP) rather than the whole of it.
+   */
+  private fun bindFileRows() {
+    val rows = findViewById<LinearLayout>(R.id.settings_files_rows)
+    rows.removeAllViews()
+    // the name the user picked (the copy in x1box/ is flash.bin, hdd.img)
+    fun fileName(pathKey: String, uriKey: String): String? =
+      prefs.getString(uriKey, null)?.let { runCatching { DocumentFile.fromSingleUri(this, Uri.parse(it))?.name }.getOrNull() }
+        ?: prefs.getString(pathKey, null)?.let { File(it) }?.takeIf { it.isFile }?.name
+    val folder = prefs.getString("gamesFolderUri", null)
+      ?.let { DocumentFile.fromTreeUri(this, Uri.parse(it))?.name }
+    val entries = listOf(
+      Triple(R.string.settings_file_games_folder, folder, SetupWizardActivity.STEP_GAMES_FOLDER),
+      Triple(R.string.settings_file_mcpx, fileName("mcpxPath", "mcpxUri"), SetupWizardActivity.STEP_MCPX),
+      Triple(R.string.settings_file_bios, fileName("flashPath", "flashUri"), SetupWizardActivity.STEP_FLASH),
+      Triple(R.string.settings_file_hdd, fileName("hddPath", "hddUri"), SetupWizardActivity.STEP_HDD),
+    )
+    for ((title, value, step) in entries) {
+      val row = layoutInflater.inflate(R.layout.settings_file_row, rows, false)
+      row.findViewById<TextView>(R.id.file_row_title).setText(title)
+      row.findViewById<TextView>(R.id.file_row_value).text = value ?: getString(R.string.setup_not_set)
+      row.findViewById<MaterialButton>(R.id.file_row_change).setOnClickListener {
+        startActivity(
+          Intent(this, SetupWizardActivity::class.java)
+            .putExtra(SetupWizardActivity.EXTRA_EDIT_STEP, step)
+            .putExtra(SetupWizardActivity.EXTRA_REQUIRE_XEMU_FILES, true)
+        )
+      }
+      rows.addView(row)
+    }
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     OrientationLocker(this).enable()
@@ -346,7 +421,7 @@ class SettingsActivity : AppCompatActivity() {
     EdgeToEdgeHelper.applySystemBarPadding(findViewById(R.id.settings_scroll))
 
     val toggleGraphicsApi = findViewById<MaterialButtonToggleGroup>(R.id.toggle_graphics_api)
-    val toggleCore = findViewById<MaterialButtonToggleGroup>(R.id.toggle_core)
+    toggleCore = findViewById(R.id.toggle_core)
     val toggleFiltering   = findViewById<MaterialButtonToggleGroup>(R.id.toggle_filtering)
     val toggleScale       = findViewById<MaterialButtonToggleGroup>(R.id.toggle_resolution_scale)
     val btn1x             = findViewById<MaterialButton>(R.id.btn_scale_1x)
@@ -370,7 +445,6 @@ class SettingsActivity : AppCompatActivity() {
     val switchShowFps      = findViewById<MaterialSwitch>(R.id.switch_show_fps)
     switchDebugLogs      = findViewById(R.id.switch_debug_logs)
     val toggleAudioDriver = findViewById<MaterialButtonToggleGroup>(R.id.toggle_audio_driver)
-    val btnSave           = findViewById<MaterialButton>(R.id.btn_settings_save)
     val btnRedoSetup      = findViewById<MaterialButton>(R.id.btn_redo_setup_wizard)
     val btnClearCache     = findViewById<MaterialButton>(R.id.btn_clear_system_cache)
     val btnExportDebugLog = findViewById<MaterialButton>(R.id.btn_export_debug_log)
@@ -385,6 +459,8 @@ class SettingsActivity : AppCompatActivity() {
     inputLanHost         = findViewById(R.id.input_lan_host)
     editLanHost          = findViewById(R.id.edit_lan_host)
     tvLanStatus          = findViewById(R.id.tv_lan_status)
+    inputKaiHost         = findViewById(R.id.input_kai_host)
+    editKaiHost          = findViewById(R.id.edit_kai_host)
     btnToggleAdvancedExperimental = findViewById(R.id.btn_toggle_advanced_experimental)
     btnInsigniaGuide     = findViewById(R.id.btn_insignia_guide)
     btnInsigniaSignUp    = findViewById(R.id.btn_insignia_sign_up)
@@ -397,7 +473,7 @@ class SettingsActivity : AppCompatActivity() {
     driverStatusText      = findViewById(R.id.settings_gpu_driver_status)
     gpuNotSupportedText   = findViewById(R.id.settings_gpu_not_supported)
     btnInstallDriver      = findViewById(R.id.btn_install_driver)
-    switchChihiro         = findViewById(R.id.switch_chihiro)
+    tvChihiroBiosStatus   = findViewById(R.id.settings_chihiro_bios_status)
     switchChihiroWidescreen = findViewById(R.id.switch_chihiro_widescreen)
     val toggleChihiroControls =
       findViewById<MaterialButtonToggleGroup>(R.id.toggle_chihiro_controls)
@@ -423,11 +499,13 @@ class SettingsActivity : AppCompatActivity() {
     updateEmulatorFilesActionState()
 
     // Load current values
-    if (prefs.getString(HakuxLaunch.PREF_CORE, HakuxLaunch.CORE_XEMU) == HakuxLaunch.CORE_HAKUX) {
+    if (HakuxLaunch.globalCore(prefs) == HakuxLaunch.CORE_HAKUX) {
       toggleCore.check(R.id.btn_core_hakux)
     } else {
       toggleCore.check(R.id.btn_core_xemu)
     }
+    // Insignia's steps differ by core (hakuxSelected)
+    toggleCore.addOnButtonCheckedListener { _, _, isChecked -> if (isChecked) refreshInsigniaStatus() }
 
     val renderer = prefs.getString("setting_renderer", "vulkan") ?: "vulkan"
     if (renderer == "opengl") {
@@ -447,13 +525,17 @@ class SettingsActivity : AppCompatActivity() {
     when (scale) {
       2    -> toggleScale.check(R.id.btn_scale_2x)
       3    -> toggleScale.check(R.id.btn_scale_3x)
+      4    -> toggleScale.check(R.id.btn_scale_4x)
+      5    -> toggleScale.check(R.id.btn_scale_5x)
+      6    -> toggleScale.check(R.id.btn_scale_6x)
       else -> toggleScale.check(R.id.btn_scale_1x)
     }
 
-    val displayMode = prefs.getInt("setting_display_mode", 0)
+    val displayMode = prefs.getInt("setting_display_mode", 3)
     when (displayMode) {
       1    -> toggleDisplayMode.check(R.id.btn_display_4_3)
       2    -> toggleDisplayMode.check(R.id.btn_display_16_9)
+      3    -> toggleDisplayMode.check(R.id.btn_display_auto)
       else -> toggleDisplayMode.check(R.id.btn_display_stretch)
     }
 
@@ -485,20 +567,14 @@ class SettingsActivity : AppCompatActivity() {
       pickDriverZip.launch(arrayOf("application/zip", "application/octet-stream"))
     }
 
-    refreshChihiroMbRomStatus()
+    refreshChihiroFileStatus()
     btnPickChihiroMbRom.setOnClickListener {
       pickChihiroMbRom.launch(arrayOf("application/octet-stream", "*/*"))
     }
+    findViewById<MaterialButton>(R.id.btn_pick_chihiro_bios).setOnClickListener {
+      pickChihiroBios.launch(arrayOf("application/octet-stream", "*/*"))
+    }
     btnPickChihiroFolder.setOnClickListener { pickChihiroFolder.launch(null) }
-    if (switchChihiro.isChecked) {
-      toggleSystemMemory.check(R.id.btn_memory_128)
-    }
-    switchChihiro.setOnCheckedChangeListener { _, checked ->
-      // The baseboard is only wired up on a 128 MiB machine.
-      if (checked) {
-        toggleSystemMemory.check(R.id.btn_memory_128)
-      }
-    }
     btnSelectDriver.setOnClickListener { showDriverSelectionDialog() }
     btnResetDriver.setOnClickListener { confirmResetDriver() }
 
@@ -525,7 +601,6 @@ class SettingsActivity : AppCompatActivity() {
       prefs.getBoolean(DebugLog.PREF_ENABLED, false)
     switchNetworkEnable.isChecked =
       prefs.getBoolean("setting_network_enable", false)
-    switchChihiro.isChecked = prefs.getBoolean("setting_chihiro", false)
     switchChihiroWidescreen.isChecked = prefs.getBoolean("setting_chihiro_widescreen", false)
     when (prefs.getString("setting_chihiro_controls", "gun")) {
       "driving" -> toggleChihiroControls.check(R.id.btn_chihiro_driving)
@@ -570,6 +645,10 @@ class SettingsActivity : AppCompatActivity() {
     btnImportDashboard.setOnClickListener {
       showDashboardImportSourcePicker()
     }
+    // the same, beside Insignia's other steps (the dashboard is where the account is made)
+    findViewById<MaterialButton>(R.id.btn_insignia_import_dashboard).setOnClickListener {
+      showDashboardImportSourcePicker()
+    }
     findViewById<MaterialButton>(R.id.btn_manage_saves).setOnClickListener {
       startActivity(Intent(this, SaveManagerActivity::class.java))
     }
@@ -578,11 +657,15 @@ class SettingsActivity : AppCompatActivity() {
       val selectedDisplayMode = when (toggleDisplayMode.checkedButtonId) {
         R.id.btn_display_4_3  -> 1
         R.id.btn_display_16_9 -> 2
+        R.id.btn_display_auto -> 3
         else                   -> 0
       }
       val selectedScale = when (toggleScale.checkedButtonId) {
         R.id.btn_scale_2x -> 2
         R.id.btn_scale_3x -> 3
+        R.id.btn_scale_4x -> 4
+        R.id.btn_scale_5x -> 5
+        R.id.btn_scale_6x -> 6
         else              -> 1
       }
       val selectedThread = when (toggleThread.checkedButtonId) {
@@ -632,7 +715,7 @@ class SettingsActivity : AppCompatActivity() {
         .putBoolean("setting_network_enable", switchNetworkEnable.isChecked)
         .putString(SystemLink.PREF_MODE, selectedLanMode())
         .putString(SystemLink.PREF_HOST, editLanHost.text?.toString()?.trim().orEmpty())
-        .putBoolean("setting_chihiro", switchChihiro.isChecked)
+        .putString(SystemLink.PREF_KAI_HOST, editKaiHost.text?.toString()?.trim().orEmpty())
         .putBoolean("setting_chihiro_widescreen", switchChihiroWidescreen.isChecked)
         .putString("setting_chihiro_controls",
                    if (toggleChihiroControls.checkedButtonId == R.id.btn_chihiro_driving)
@@ -657,6 +740,9 @@ class SettingsActivity : AppCompatActivity() {
 
     btnClearCache.setOnClickListener {
       showClearCacheConfirmation()
+    }
+    findViewById<MaterialButton>(R.id.btn_reset_all_settings).setOnClickListener {
+      confirmResetAllSettings()
     }
     btnExportDebugLog.setOnClickListener {
       if (!DebugLog.hasAnyLog(this)) {
@@ -694,16 +780,16 @@ class SettingsActivity : AppCompatActivity() {
       showInitializeHddLayoutPicker(btnInitializeRetailHdd)
     }
 
-    btnSave.setOnClickListener {
-      if (selectedLanMode() == SystemLink.MODE_JOIN && editLanHost.text.isNullOrBlank()) {
-        inputLanHost.error = getString(R.string.settings_lan_join_needs_host)
-        inputLanHost.requestFocus()
-        return@setOnClickListener
-      }
+    saveSettings = {
       try {
-        val toastResult = persistSettings()
-        Toast.makeText(this, toastResult.first, toastResult.second).show()
-        finish()
+        persistSettings()
+        // System Link saved without the address it needs: said, as Save did
+        when {
+          selectedLanMode() == SystemLink.MODE_JOIN && editLanHost.text.isNullOrBlank() ->
+            Toast.makeText(this, R.string.settings_lan_join_needs_host, Toast.LENGTH_LONG).show()
+          selectedLanMode() == SystemLink.MODE_KAI && editKaiHost.text.isNullOrBlank() ->
+            Toast.makeText(this, R.string.settings_kai_needs_address, Toast.LENGTH_LONG).show()
+        }
       } catch (error: Exception) {
         Toast.makeText(
           this,
@@ -747,7 +833,7 @@ class SettingsActivity : AppCompatActivity() {
     if (!prefs.contains("setting_tcg_thread")) editor.putString("setting_tcg_thread", "multi")
     if (!prefs.contains("setting_audio_driver")) editor.putString("setting_audio_driver", "openslES")
     if (!prefs.contains("setting_surface_scale")) editor.putInt("setting_surface_scale", 1)
-    if (!prefs.contains("setting_display_mode")) editor.putInt("setting_display_mode", 0)
+    if (!prefs.contains("setting_display_mode")) editor.putInt("setting_display_mode", 3)
     if (!prefs.contains("setting_system_memory_mib")) editor.putInt("setting_system_memory_mib", 64)
     if (!prefs.contains("tcg_tb_size")) editor.putInt("tcg_tb_size", 256)
 
@@ -1116,6 +1202,7 @@ class SettingsActivity : AppCompatActivity() {
       getString(R.string.settings_import_emulator_files_success, summary),
       Toast.LENGTH_LONG,
     ).show()
+    skipSaveOnPause = true
     recreate()
   }
 
@@ -1233,7 +1320,7 @@ class SettingsActivity : AppCompatActivity() {
     parseTomlBoolean(sections, "display.window", "vsync")
       ?.let { editor.putBoolean("setting_vsync", it) }
     parseTomlInt(sections, "display.quality", "surface_scale")
-      ?.coerceIn(1, 3)
+      ?.coerceIn(1, 6)
       ?.let { editor.putInt("setting_surface_scale", it) }
     parseTomlBoolean(sections, "audio", "use_dsp")
       ?.let { editor.putBoolean("setting_use_dsp", it) }
@@ -1255,8 +1342,11 @@ class SettingsActivity : AppCompatActivity() {
       ?.let { editor.putString("setting_audio_driver", it) }
     parseTomlBoolean(sections, "net", "enable")
       ?.let { editor.putBoolean("setting_network_enable", it) }
+    // A Chihiro machine's 128 MiB was forced by its mode, which now follows
+    // the game: not taken as the Xbox games' memory.
+    val wasChihiro = parseTomlBoolean(sections, "sys", "chihiro") == true
     parseTomlInt(sections, "sys", "mem_limit")
-      ?.takeIf { it == 64 || it == 128 }
+      ?.takeIf { it == 64 || it == 128 && !wasChihiro }
       ?.let { editor.putInt("setting_system_memory_mib", it) }
     parseTomlString(sections, "sys", "chihiro_controls")
       ?.lowercase(Locale.US)
@@ -1264,11 +1354,6 @@ class SettingsActivity : AppCompatActivity() {
       ?.let { editor.putString("setting_chihiro_controls", it) }
     parseTomlBoolean(sections, "chihiro.settings", "widescreen")
       ?.let { editor.putBoolean("setting_chihiro_widescreen", it) }
-    parseTomlBoolean(sections, "sys", "chihiro")
-      ?.let {
-        editor.putBoolean("setting_chihiro", it)
-        if (it) editor.putInt("setting_system_memory_mib", 128)
-      }
   }
 
   private fun parseSimpleTomlSections(file: File): Map<String, Map<String, String>> {
@@ -1440,11 +1525,15 @@ class SettingsActivity : AppCompatActivity() {
 
   private fun setupSystemLink() {
     when (prefs.getString(SystemLink.PREF_MODE, SystemLink.MODE_OFF)) {
+      SystemLink.MODE_AUTO -> toggleLanMode.check(R.id.btn_lan_auto)
       SystemLink.MODE_HOST -> toggleLanMode.check(R.id.btn_lan_host)
       SystemLink.MODE_JOIN -> toggleLanMode.check(R.id.btn_lan_join)
+      SystemLink.MODE_KAI  -> toggleLanMode.check(R.id.btn_lan_kai)
       else                 -> toggleLanMode.check(R.id.btn_lan_off)
     }
     editLanHost.setText(prefs.getString(SystemLink.PREF_HOST, "").orEmpty())
+    editKaiHost.setText(prefs.getString(SystemLink.PREF_KAI_HOST, "").orEmpty())
+    editKaiHost.doAfterTextChanged { inputKaiHost.error = null }
     toggleLanMode.addOnButtonCheckedListener { _, _, isChecked ->
       if (isChecked) refreshSystemLinkStatus()
     }
@@ -1457,13 +1546,20 @@ class SettingsActivity : AppCompatActivity() {
   }
 
   private fun selectedLanMode(): String = when (toggleLanMode.checkedButtonId) {
+    R.id.btn_lan_auto -> SystemLink.MODE_AUTO
     R.id.btn_lan_host -> SystemLink.MODE_HOST
     R.id.btn_lan_join -> SystemLink.MODE_JOIN
+    R.id.btn_lan_kai  -> SystemLink.MODE_KAI
     else              -> SystemLink.MODE_OFF
   }
 
+  /** The EEPROM whose MAC System Link uses: the selected core's (hakuX keeps its own). */
+  private fun systemLinkEepromFile(): File =
+    if (HakuxLaunch.globalCore(prefs) == HakuxLaunch.CORE_HAKUX) File(filesDir, "hakux/hdd/eeprom.bin")
+    else resolveEepromFile()
+
   private fun currentMacLabel(): String {
-    val eeprom = resolveEepromFile()
+    val eeprom = systemLinkEepromFile()
     return runCatching { XboxEepromEditor.formatMac(XboxEepromEditor.readMac(eeprom)) }
       .getOrElse { getString(R.string.settings_lan_mac_unknown) }
   }
@@ -1471,6 +1567,7 @@ class SettingsActivity : AppCompatActivity() {
   private fun refreshSystemLinkStatus() {
     val mode = selectedLanMode()
     layoutLanJoin.visibility = if (mode == SystemLink.MODE_JOIN) View.VISIBLE else View.GONE
+    inputKaiHost.visibility = if (mode == SystemLink.MODE_KAI) View.VISIBLE else View.GONE
     tvLanStatus.text = when (mode) {
       SystemLink.MODE_HOST -> {
         val addresses = SystemLink.localAddresses()
@@ -1481,6 +1578,8 @@ class SettingsActivity : AppCompatActivity() {
         }
       }
       SystemLink.MODE_JOIN -> getString(R.string.settings_lan_status_join, currentMacLabel())
+      SystemLink.MODE_AUTO -> getString(R.string.settings_lan_status_auto, currentMacLabel())
+      SystemLink.MODE_KAI -> getString(R.string.settings_lan_status_kai, currentMacLabel())
       else -> getString(R.string.settings_lan_status_off)
     }
   }
@@ -1523,7 +1622,7 @@ class SettingsActivity : AppCompatActivity() {
   }
 
   private fun confirmRandomizeMac() {
-    val eeprom = resolveEepromFile()
+    val eeprom = systemLinkEepromFile()
     if (!eeprom.isFile) {
       Toast.makeText(this, R.string.settings_lan_randomize_mac_no_eeprom, Toast.LENGTH_LONG).show()
       return
@@ -1550,6 +1649,32 @@ class SettingsActivity : AppCompatActivity() {
   }
 
   private fun refreshInsigniaStatus() {
+    if (hakuxSelected()) {
+      val setupUri = resolveInsigniaSetupAssistantUri()
+      val setupName = resolveInsigniaSetupAssistantName()
+      val lines = listOf(
+        getString(R.string.settings_insignia_status_hakux),
+        getString(
+          if (switchNetworkEnable.isChecked && selectedLanMode() == SystemLink.MODE_OFF)
+            R.string.settings_insignia_status_hakux_network_ready
+          else R.string.settings_insignia_status_hakux_network_off,
+        ),
+        getString(
+          if (HakuxLaunch.hakuxDashboard(this).isFile) R.string.settings_insignia_status_hakux_dashboard_ready
+          else R.string.settings_insignia_status_hakux_dashboard_missing,
+        ),
+        when {
+          setupUri != null && hasPersistedReadPermission(setupUri) -> getString(
+            R.string.settings_insignia_status_setup_selected,
+            setupName ?: getString(R.string.settings_insignia_setup_source_unknown),
+          )
+          setupName != null -> getString(R.string.settings_insignia_status_setup_inaccessible, setupName)
+          else -> getString(R.string.settings_insignia_status_setup_missing)
+        },
+      )
+      tvInsigniaStatus.text = lines.joinToString("\n")
+      return
+    }
     val hddFile = resolveHddFile()
     val eepromFile = resolveEepromFile()
     val setupUri = resolveInsigniaSetupAssistantUri()
@@ -1632,8 +1757,30 @@ class SettingsActivity : AppCompatActivity() {
     ).joinToString("\n")
   }
 
+  /** The core picked on this screen (saved or not): Insignia's steps follow it. */
+  private fun hakuxSelected(): Boolean = toggleCore.checkedButtonId == R.id.btn_core_hakux
+
+  /**
+   * The hakuX core's network for Insignia: its own internet (x1box_nat.c, which answers
+   * Xbox Live's names from Insignia's list), so the network on and System Link off.
+   */
+  private fun prepareHakuxInsigniaNetworking() {
+    switchNetworkEnable.isChecked = true
+    toggleLanMode.check(R.id.btn_lan_off)
+    prefs.edit()
+      .putBoolean("setting_network_enable", true)
+      .putString(SystemLink.PREF_MODE, SystemLink.MODE_OFF)
+      .apply()
+  }
+
   private fun prepareInsigniaNetworking() {
     if (isPreparingInsignia || isInitializingHdd || isImportingDashboard) {
+      return
+    }
+    if (hakuxSelected()) {
+      prepareHakuxInsigniaNetworking()
+      refreshInsigniaStatus()
+      Toast.makeText(this, R.string.settings_insignia_prepare_hakux, Toast.LENGTH_LONG).show()
       return
     }
 
@@ -1725,6 +1872,12 @@ class SettingsActivity : AppCompatActivity() {
 
   private fun launchInsigniaSetupAssistant(uri: Uri) {
     persistUriPermission(uri)
+    if (hakuxSelected()) {
+      prefs.edit().putString(HakuxLaunch.PREF_CORE, HakuxLaunch.CORE_HAKUX).apply()
+      prepareHakuxInsigniaNetworking()
+      HakuxLaunch.launch(this, uri.toString())
+      return
+    }
     switchNetworkEnable.isChecked = true
     val launchEditor = prefs.edit()
     PerGameSettingsManager.applyRuntimeOverridesToEditor(
@@ -1787,18 +1940,7 @@ class SettingsActivity : AppCompatActivity() {
       eepromEditable = false
       eepromMissing = true
       eepromError = false
-      setEepromEditorEnabled(false)
-      setEepromLanguageSelection(selectedEepromLanguage)
-      setEepromVideoSelection(selectedEepromVideoStandard)
-      setEepromVideoSettingsSelection(
-        XboxEepromEditor.VideoSettings(
-          allow480p = false,
-          allow720p = false,
-          allow1080i = false,
-          aspectRatio = selectedEepromAspectRatio,
-          refreshRate = selectedEepromRefreshRate,
-        )
-      )
+      showStoredEepromChoices()
       tvEepromStatus.text = getString(
         R.string.settings_eeprom_status_missing,
         eepromFile.absolutePath,
@@ -1811,7 +1953,6 @@ class SettingsActivity : AppCompatActivity() {
       eepromEditable = true
       eepromMissing = false
       eepromError = false
-      setEepromEditorEnabled(true)
       setEepromLanguageSelection(snapshot.language)
       setEepromVideoSelection(snapshot.videoStandard)
       setEepromVideoSettingsSelection(snapshot.videoSettings)
@@ -1829,18 +1970,7 @@ class SettingsActivity : AppCompatActivity() {
       eepromEditable = false
       eepromMissing = false
       eepromError = true
-      setEepromEditorEnabled(false)
-      setEepromLanguageSelection(selectedEepromLanguage)
-      setEepromVideoSelection(selectedEepromVideoStandard)
-      setEepromVideoSettingsSelection(
-        XboxEepromEditor.VideoSettings(
-          allow480p = false,
-          allow720p = false,
-          allow1080i = false,
-          aspectRatio = selectedEepromAspectRatio,
-          refreshRate = selectedEepromRefreshRate,
-        )
-      )
+      showStoredEepromChoices()
       tvEepromStatus.text = getString(
         R.string.settings_eeprom_status_invalid,
         eepromFile.absolutePath,
@@ -1849,18 +1979,7 @@ class SettingsActivity : AppCompatActivity() {
       eepromEditable = false
       eepromMissing = false
       eepromError = true
-      setEepromEditorEnabled(false)
-      setEepromLanguageSelection(selectedEepromLanguage)
-      setEepromVideoSelection(selectedEepromVideoStandard)
-      setEepromVideoSettingsSelection(
-        XboxEepromEditor.VideoSettings(
-          allow480p = false,
-          allow720p = false,
-          allow1080i = false,
-          aspectRatio = selectedEepromAspectRatio,
-          refreshRate = selectedEepromRefreshRate,
-        )
-      )
+      showStoredEepromChoices()
       tvEepromStatus.text = getString(
         R.string.settings_eeprom_status_error,
         eepromFile.absolutePath,
@@ -1901,7 +2020,36 @@ class SettingsActivity : AppCompatActivity() {
     dropdownGameOrientation.setText(getString(option.labelRes), false)
   }
 
+  /*
+   * Without a usable xemu EEPROM the editor still works: its choices are the
+   * ones stored with the settings (XboxEepromEditor.PREF_*), which the hakuX
+   * core boots with, and xemu's EEPROM takes them once it exists.
+   */
+  private fun showStoredEepromChoices() {
+    XboxEepromEditor.Language.fromId(prefs.getInt(XboxEepromEditor.PREF_LANGUAGE, -1).toUInt())
+      ?.let { selectedEepromLanguage = it }
+    XboxEepromEditor.VideoStandard.fromId(prefs.getInt(XboxEepromEditor.PREF_VIDEO_STANDARD, -1).toUInt())
+      ?.let { selectedEepromVideoStandard = it }
+    setEepromLanguageSelection(selectedEepromLanguage)
+    setEepromVideoSelection(selectedEepromVideoStandard)
+    setEepromVideoSettingsSelection(
+      XboxEepromEditor.videoSettings(prefs.getInt(XboxEepromEditor.PREF_VIDEO_FLAGS, 0).toUInt())
+    )
+  }
+
   private fun applyEepromEdits(): Pair<Int, Int> {
+    val videoSettings = XboxEepromEditor.VideoSettings(
+      allow480p = switchEeprom480p.isChecked,
+      allow720p = switchEeprom720p.isChecked,
+      allow1080i = switchEeprom1080i.isChecked,
+      aspectRatio = selectedEepromAspectRatio,
+      refreshRate = selectedEepromRefreshRate,
+    )
+    prefs.edit()
+      .putInt(XboxEepromEditor.PREF_LANGUAGE, selectedEepromLanguage.id.toInt())
+      .putInt(XboxEepromEditor.PREF_VIDEO_STANDARD, selectedEepromVideoStandard.id.toInt())
+      .putInt(XboxEepromEditor.PREF_VIDEO_FLAGS, videoSettings.toManagedBits().toInt())
+      .apply()
     if (eepromMissing) {
       return Pair(R.string.settings_saved_eeprom_missing, Toast.LENGTH_LONG)
     }
@@ -1914,13 +2062,7 @@ class SettingsActivity : AppCompatActivity() {
         resolveEepromFile(),
         selectedEepromLanguage,
         selectedEepromVideoStandard,
-        XboxEepromEditor.VideoSettings(
-          allow480p = switchEeprom480p.isChecked,
-          allow720p = switchEeprom720p.isChecked,
-          allow1080i = switchEeprom1080i.isChecked,
-          aspectRatio = selectedEepromAspectRatio,
-          refreshRate = selectedEepromRefreshRate,
-        ),
+        videoSettings,
       )
       if (changed) {
         Pair(R.string.settings_saved_with_eeprom, Toast.LENGTH_SHORT)
@@ -1930,20 +2072,6 @@ class SettingsActivity : AppCompatActivity() {
     } catch (_: Exception) {
       Pair(R.string.settings_saved_eeprom_failed, Toast.LENGTH_LONG)
     }
-  }
-
-  private fun setEepromEditorEnabled(enabled: Boolean) {
-    inputEepromLanguage.isEnabled = enabled
-    inputEepromVideoStandard.isEnabled = enabled
-    inputEepromAspectRatio.isEnabled = enabled
-    inputEepromRefreshRate.isEnabled = enabled
-    dropdownEepromLanguage.isEnabled = enabled
-    dropdownEepromVideoStandard.isEnabled = enabled
-    dropdownEepromAspectRatio.isEnabled = enabled
-    dropdownEepromRefreshRate.isEnabled = enabled
-    switchEeprom480p.isEnabled = enabled
-    switchEeprom720p.isEnabled = enabled
-    switchEeprom1080i.isEnabled = enabled
   }
 
   private fun setEepromLanguageSelection(language: XboxEepromEditor.Language) {
@@ -1980,6 +2108,63 @@ class SettingsActivity : AppCompatActivity() {
     val option = eepromRefreshRateOptions.firstOrNull { it.value == refreshRate }
       ?: eepromRefreshRateOptions.first()
     dropdownEepromRefreshRate.setText(getString(option.labelRes), false)
+  }
+
+  private fun confirmResetAllSettings() {
+    MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(R.string.settings_reset_all_title)
+      .setMessage(R.string.settings_reset_all_message)
+      .setPositiveButton(R.string.settings_reset_all_action) { _, _ -> resetAllSettings() }
+      .setNegativeButton(android.R.string.cancel, null)
+      .show()
+  }
+
+  /**
+   * The global settings this screen saves, back to the values it shows for a
+   * fresh install. Written explicitly rather than removed, so the screen and
+   * the native side (which keeps its own fallbacks) agree. Per-game overrides
+   * live in their own store and are left alone, as are file paths, the
+   * library, EEPROM, GPU driver, System Link addresses and Insignia state.
+   */
+  private fun resetAllSettings() {
+    val wasDebugLoggingEnabled = prefs.getBoolean(DebugLog.PREF_ENABLED, false)
+    prefs.edit()
+      .putString(HakuxLaunch.PREF_CORE, HakuxLaunch.CORE_HAKUX)
+      .putString("setting_renderer", "vulkan")
+      .putString("setting_filtering", "nearest") // what migration V2 gives a fresh install
+      .putInt("setting_surface_scale", 1)
+      .putInt("setting_display_mode", 3)
+      .putInt("setting_frame_rate_limit", 60)
+      .putInt("setting_system_memory_mib", 64)
+      .remove(OrientationPreferences.PREF_UI_ORIENTATION)
+      .remove(OrientationPreferences.PREF_GAME_ORIENTATION)
+      .putString("setting_tcg_thread", "multi")
+      .putBoolean("setting_use_dsp", false)
+      .putBoolean("setting_use_dsp_jit", true)
+      .putBoolean(PREF_HRTF, false)
+      .putBoolean("setting_cache_shaders", true)
+      .putBoolean("setting_hard_fpu", true)
+      .putBoolean("setting_vsync", false)
+      .putBoolean("setting_skip_boot_anim", true)
+      .putBoolean("draw_reorder", false)
+      .putBoolean("draw_merge_v2", false)
+      .putBoolean("async_compile", false)
+      .putBoolean("show_fps", false)
+      .putBoolean(DebugLog.PREF_ENABLED, false)
+      .putBoolean("setting_network_enable", false)
+      .putString(SystemLink.PREF_MODE, SystemLink.MODE_OFF)
+      .putBoolean("setting_chihiro_widescreen", false)
+      .putString("setting_chihiro_controls", "gun")
+      .putString("setting_audio_driver", "openslES")
+      .putInt("tcg_tb_size", 256)
+      .apply()
+    if (wasDebugLoggingEnabled) {
+      DebugLog.setEnabled(context = this, value = false)
+    }
+    Toast.makeText(this, R.string.settings_reset_all_done, Toast.LENGTH_SHORT).show()
+    // Reload the screen on the defaults, without saving the old values over them.
+    skipSaveOnPause = true
+    recreate()
   }
 
   private fun showClearCacheConfirmation() {
@@ -2196,7 +2381,7 @@ class SettingsActivity : AppCompatActivity() {
 
   private fun showDashboardImportSourcePicker() {
     val hddFile = resolveHddFile()
-    if (hddFile == null) {
+    if (hddFile == null && !hakuxSelected()) {
       Toast.makeText(this, R.string.settings_hdd_status_missing, Toast.LENGTH_LONG).show()
       return
     }
@@ -2242,7 +2427,7 @@ class SettingsActivity : AppCompatActivity() {
   }
 
   private fun prepareDashboardImportFromZip(uri: Uri) {
-    val hddFile = resolveHddFile()
+    val hddFile = if (hakuxSelected()) hakuxHddRoot() else resolveHddFile()
     if (hddFile == null) {
       Toast.makeText(this, R.string.settings_hdd_status_missing, Toast.LENGTH_LONG).show()
       return
@@ -2254,7 +2439,7 @@ class SettingsActivity : AppCompatActivity() {
   }
 
   private fun prepareDashboardImportFromFolder(uri: Uri) {
-    val hddFile = resolveHddFile()
+    val hddFile = if (hakuxSelected()) hakuxHddRoot() else resolveHddFile()
     if (hddFile == null) {
       Toast.makeText(this, R.string.settings_hdd_status_missing, Toast.LENGTH_LONG).show()
       return
@@ -2265,6 +2450,9 @@ class SettingsActivity : AppCompatActivity() {
     }
   }
 
+  /** The hakuX core's hard disk: a folder per partition (C: Partition2, E: Partition1). */
+  private fun hakuxHddRoot(): File = File(filesDir, "hakux/hdd")
+
   private fun startDashboardImportPreparation(
     hddFile: File,
     prepareSource: (File) -> File,
@@ -2272,6 +2460,7 @@ class SettingsActivity : AppCompatActivity() {
     if (isImportingDashboard) {
       return
     }
+    val hakux = hakuxSelected()
 
     isImportingDashboard = true
     btnImportDashboard.isEnabled = false
@@ -2298,6 +2487,7 @@ class SettingsActivity : AppCompatActivity() {
           bootNote = bootPreparation.note,
           bootAliasCreated = bootPreparation.aliasCreated,
           retailBootReady = bootPreparation.retailBootReady,
+          hakux = hakux,
         )
       }
 
@@ -2327,7 +2517,8 @@ class SettingsActivity : AppCompatActivity() {
       .setMessage(
         buildString {
           append(
-            getString(
+            if (plan.hakux) getString(R.string.settings_dashboard_import_message_hakux, plan.summary)
+            else getString(
               R.string.settings_dashboard_import_message,
               plan.summary,
               plan.backupDir.absolutePath,
@@ -2360,11 +2551,16 @@ class SettingsActivity : AppCompatActivity() {
 
     Thread {
       val result = runCatching {
-        XboxDashboardImporter.importDashboard(
-          hddFile = plan.hddFile,
-          sourceRoot = plan.sourceDir,
-          backupRoot = plan.backupDir,
-        )
+        if (plan.hakux) {
+          importHakuxDashboard(plan.sourceDir, plan.hddFile)
+          plan.backupDir.delete()                // nothing is backed up: the files are the user's
+        } else {
+          XboxDashboardImporter.importDashboard(
+            hddFile = plan.hddFile,
+            sourceRoot = plan.sourceDir,
+            backupRoot = plan.backupDir,
+          )
+        }
       }
 
       runOnUiThread {
@@ -2373,6 +2569,10 @@ class SettingsActivity : AppCompatActivity() {
         btnImportDashboard.isEnabled = true
         refreshInsigniaStatus()
         result.onSuccess {
+          if (plan.hakux) {
+            Toast.makeText(this, R.string.settings_dashboard_import_success_hakux, Toast.LENGTH_LONG).show()
+            return@onSuccess
+          }
           val messageRes = when {
             plan.bootAliasCreated -> R.string.settings_dashboard_import_success_with_alias
             !plan.retailBootReady -> R.string.settings_dashboard_import_success_without_retail_boot
@@ -2391,6 +2591,24 @@ class SettingsActivity : AppCompatActivity() {
         }
       }
     }.start()
+  }
+
+  /** The import layout's C and E folders into the hakuX core's Partition2 and Partition1, over what is there. */
+  private fun importHakuxDashboard(layoutRoot: File, hddRoot: File) {
+    for ((drive, partition) in listOf("C" to "Partition2", "E" to "Partition1")) {
+      val source = File(layoutRoot, drive)
+      if (!source.isDirectory) continue
+      val target = File(hddRoot, partition)
+      source.walkTopDown().forEach { f ->
+        val rel = f.relativeTo(source)
+        val out = File(target, rel.path)
+        if (f.isDirectory) {
+          if (!out.isDirectory && !out.mkdirs()) throw IOException("Failed to create ${out.absolutePath}.")
+        } else {
+          f.copyTo(out, overwrite = true)
+        }
+      }
+    }
   }
 
   private fun createDashboardWorkingDirectory(): File {
@@ -2987,65 +3205,14 @@ class SettingsActivity : AppCompatActivity() {
     return file.takeIf { it.isFile }
   }
 
-  /**
-   * The Chihiro baseboard flash ROM (SEGABOOT). hw/xbox/chihiro.c looks for it
-   * by name in the directory holding the BIOS, so copy it next to flash.bin
-   * under the emulator's own storage rather than asking the user to place a
-   * file inside Android/data by hand.
-   */
-  private val chihiroMbRomNames = listOf(
-    "fpr21042_m29w160et.bin",
-    "fpr-23887_29lv160te.ic4",
-    "fpr-23887.bin",
-  )
-
-  private fun chihiroMbRomDir(): File = File(getExternalFilesDir(null) ?: filesDir, "x1box")
-
-  private fun installedChihiroMbRom(): File? {
-    val dir = chihiroMbRomDir()
-    return chihiroMbRomNames.map { File(dir, it) }.firstOrNull { it.isFile && it.length() > 0L }
-  }
-
-  private fun refreshChihiroMbRomStatus() {
-    val installed = installedChihiroMbRom()
-    tvChihiroMbRomStatus.text = if (installed == null) {
-      getString(R.string.settings_chihiro_mbrom_missing)
-    } else {
-      getString(R.string.settings_chihiro_mbrom_installed, installed.name)
-    }
-  }
-
-  private fun installChihiroMbRom(uri: Uri) {
-    val sourceName = (getFileName(uri) ?: uri.lastPathSegment ?: "").lowercase(Locale.ROOT)
-    // Accept either of the known dumps, matched on name so the file lands under
-    // a name chihiro.c will actually look for.
-    val destName = chihiroMbRomNames.firstOrNull { it.lowercase(Locale.ROOT) == sourceName }
-      ?: chihiroMbRomNames.first()
-
-    val dir = chihiroMbRomDir()
-    if (!dir.exists() && !dir.mkdirs()) {
-      Toast.makeText(this, R.string.settings_chihiro_mbrom_copy_failed, Toast.LENGTH_LONG).show()
-      return
-    }
-
-    val target = File(dir, destName)
-    val copied = runCatching {
-      contentResolver.openInputStream(uri)?.use { input ->
-        // chihiro_load_flash_rom() rejects anything over 4 MiB.
-        val bytes = input.readBytes()
-        if (bytes.isEmpty() || bytes.size > 4 * 1024 * 1024) {
-          return@use false
-        }
-        target.writeBytes(bytes)
-        true
-      } ?: false
-    }.getOrDefault(false)
-
-    if (!copied) {
-      target.delete()
-      Toast.makeText(this, R.string.settings_chihiro_mbrom_invalid, Toast.LENGTH_LONG).show()
-    }
-    refreshChihiroMbRomStatus()
+  /** What the xemu core has of a Chihiro game's own files (ChihiroFiles). */
+  private fun refreshChihiroFileStatus() {
+    tvChihiroBiosStatus.text = ChihiroFiles.installedBios(this)
+      ?.let { getString(R.string.settings_chihiro_bios_installed) }
+      ?: getString(R.string.settings_chihiro_bios_missing)
+    tvChihiroMbRomStatus.text = ChihiroFiles.installedMbRom(this)
+      ?.let { getString(R.string.settings_chihiro_mbrom_installed, it.name) }
+      ?: getString(R.string.settings_chihiro_mbrom_missing)
   }
 
   /**
@@ -3082,12 +3249,7 @@ class SettingsActivity : AppCompatActivity() {
           prefs.edit()
             .putString("dvdPath", dest.absolutePath)
             .remove("dvdUri")
-            .putBoolean("setting_chihiro", true)
-            .putInt("setting_system_memory_mib", 128)
             .commit()
-          switchChihiro.isChecked = true
-          findViewById<MaterialButtonToggleGroup>(R.id.toggle_system_memory)
-            .check(R.id.btn_memory_128)
           Toast.makeText(this, getString(R.string.chihiro_folder_ready, n),
                          Toast.LENGTH_LONG).show()
         }.onFailure { e ->

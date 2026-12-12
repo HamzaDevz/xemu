@@ -202,6 +202,7 @@ bool nc_intr_dispatch(NcKernel *k, bool cpu_enabled)
             continue;
         }
         hold_report(level);
+        nc_irq_delivered(level);
         g_isr_line = (uint8_t)level;
         if (!k->isr_thread) {
             k->isr_thread = nc_ps_kernel_thread(k, ISR_STACK, ISR_PRIORITY);
@@ -210,7 +211,7 @@ bool nc_intr_dispatch(NcKernel *k, bool cpu_enabled)
             }
         }
         NcThread *t = k->isr_thread;
-        const uint32_t esp = t->stack_base - 16 - 12;
+        const uint32_t esp = nc_ps_frame_top(t) - 16 - 12;
         nc_vm_wr32(k->vm, esp, k->isr_return_va);
         nc_vm_wr32(k->vm, esp + 4, obj);
         nc_vm_wr32(k->vm, esp + 8, nc_vm_rd32(k->vm, obj + KI_CONTEXT));
@@ -231,6 +232,36 @@ bool nc_intr_dispatch(NcKernel *k, bool cpu_enabled)
     return false;
 }
 
+/*
+ * A device's interrupt that rose before a timeout fell due is served before
+ * the timeout, as the hardware's would be: it preempts the code at once. Here
+ * the guest CPU can be held for a while (FEX compiling a level's code), and
+ * once it is back the clock has run on. Timeouts first, and a thread waiting
+ * on a transfer that finished meanwhile wakes timed out. OutRun 2's beta
+ * cancels its USB request then, and crashes on the completion that follows
+ * (the request's TDs freed, 1b2028 in outrun2.xbe).
+ */
+bool nc_intr_ahead(NcKernel *k)
+{
+    if (k->in_isr || k->in_dpc || nc_dpc_pending()) {
+        return true;
+    }
+    static uint64_t s_put_first[NC_IRQ_LINES];  /* the rise each line was last put first for */
+    const uint32_t lines = nc_irq_lines();
+    for (unsigned level = 0; lines && level < NC_IRQ_LINES; level++) {
+        const uint32_t obj = k->irq_obj[level];
+        if (!(lines & (1u << level)) || !obj || (uint8_t)nc_vm_rd32(k->vm, obj + KI_IRQL) <= *irql(k)) {
+            continue;
+        }
+        const uint64_t rise = nc_irq_rise_ns(level);
+        if (rise != s_put_first[level]) {
+            s_put_first[level] = rise;  /* once a rise: one held by IF stays behind the clock */
+            return true;
+        }
+    }
+    return false;
+}
+
 void nc_intr_return(NcKernel *k)
 {
     k->in_isr = false;
@@ -241,8 +272,18 @@ void nc_intr_return(NcKernel *k)
         k->isr_thread->state = NC_T_SUSPENDED;
     }
     /* Code interrupted at DISPATCH_LEVEL or above continues before anything else. */
-    if (k->isr_saved_irql >= 2 && k->isr_interrupted && k->isr_interrupted->state == NC_T_READY) {
-        k->resume_first = k->isr_interrupted;
+    NcThread *t = k->isr_interrupted;
+    if (k->isr_saved_irql >= 2 && t && t->state == NC_T_READY) {
+        k->resume_first = t;
+    } else if (k->isr_saved_irql > 0 && t && t->state != NC_T_READY) {
+        /* It went to wait (or suspended itself) as the interrupt came: the
+         * IRQL is its own, back when it runs again (ps.c nc_ps_schedule);
+         * the CPU meanwhile at PASSIVE_LEVEL, for the DPCs that end its wait. */
+        if (t->state != NC_T_TERMINATED && !t->has_wait_irql) {
+            t->wait_irql = k->isr_saved_irql;
+            t->has_wait_irql = true;
+        }
+        *irql(k) = 0;
     }
     k->isr_interrupted = NULL;
     k->resched = true;

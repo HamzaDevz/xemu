@@ -10,7 +10,7 @@
  * Guest layouts (nxdk xboxkrnl.h, CC0; 32-bit):
  *   KTHREAD (0x110): Header 0x00 (Type, Size 0x02, SignalState 0x04, WaitListHead 0x08),
  *     MutantListHead 0x10, StackBase 0x1C, StackLimit 0x20, KernelStack 0x24, TlsData 0x28,
- *     State 0x2C, Priority 0x32, ApcState.ApcListHead[2] 0x34, ApcState.Process 0x44,
+ *     State 0x2C, NpxState 0x30, Priority 0x32, ApcState.ApcListHead[2] 0x34, ApcState.Process 0x44,
  *     Quantum 0x6C, BasePriority 0x70, ThreadListEntry 0x104
  *   KPROCESS (0x1C): ReadyListHead 0x00, ThreadListHead 0x08, StackCount 0x10,
  *     ThreadQuantum 0x14 (XSetProcessQuantumLength: ms * 3), BasePriority 0x18
@@ -19,6 +19,7 @@
  *     PRCB at 0x28 starting with CurrentThread
  */
 #include "native/kernel/kernel.h"
+#include "native/dev/usb.h"
 
 #include <stdio.h>
 #include <time.h>
@@ -34,6 +35,7 @@
 #define KT_KERNEL_STACK  0x24
 #define KT_TLS_DATA      0x28
 #define KT_STATE         0x2C
+#define KT_NPX_STATE     0x30
 #define KT_PRIORITY      0x32
 #define KT_APC_LISTS     0x34
 #define KT_APC_PROCESS   0x44
@@ -56,6 +58,14 @@
 #define PCR_STACK_BASE     0x04
 #define PCR_STACK_LIMIT    0x08
 #define PCR_CURRENT_THREAD 0x28
+
+/* FX_SAVE_AREA (nboxkrnl ki.hpp): FLOATING_SAVE_AREA (an FXSAVE image, 512
+ * bytes, then Cr0NpxState) and 12 bytes of alignment */
+#define FX_SAVE_AREA          0x210
+#define FX_CONTROL_WORD       0x00
+#define FX_MXCSR              0x18
+#define FX_CR0_NPX_STATE      0x200
+#define NPX_STATE_NOT_LOADED  0x0A      /* CR0_TS | CR0_MP */
 
 #define STACK_REGION   0xD0000000u
 #define STACK_GUARD    0x10000u
@@ -141,10 +151,17 @@ static NcThread *thread_create(NcKernel *k, uint32_t stack_size, uint32_t tls_si
     if (!et) {
         return NULL;
     }
-    /* TLS sits right under StackBase, unaligned: XAPI sizes it as
-     * align16(template) + 4 and indexes it from StackBase (fs:[4]) with a
-     * negative TLS index, so its first dword (pointing at the 16-byte
-     * aligned block after it) is at exactly StackBase - TlsDataSize. */
+    /* The stack's top as the Xbox kernel lays it out (KiInitializeContextThread;
+     * nboxkrnl, after Cxbx-Reloaded): the FX save area right under StackBase,
+     * the TLS under it, the thread's frames under that. The TIB's StackBase
+     * (fs:[4]) is the save area's bottom: XAPI sizes the TLS as
+     * align16(template) + 4 and indexes it from there with a negative TLS
+     * index, so its first dword (pointing at the 16-byte aligned block after
+     * it) is at exactly fs:[4] - TlsDataSize. Without the save area a title's
+     * frames sat 0x210 bytes nearer the top than on the console: Silent
+     * Hill 2 reads 0x170 bytes over its stack pointer near the bottom of its
+     * calls, into the save area there, past the stack here (a fault the
+     * title doesn't handle: the game gone, loading a room). */
     const uint32_t tls = nc_align_up(tls_size, 4);
     /* As the real PsCreateSystemThreadEx, no thread gets less than 12 KiB:
      * Splinter Cell starts one asking for under a page and uses ~5 KiB. */
@@ -153,27 +170,34 @@ static NcThread *thread_create(NcKernel *k, uint32_t stack_size, uint32_t tls_si
     } else if (stack_size < MIN_STACK) {
         stack_size = MIN_STACK;
     }
-    const uint32_t size = nc_align_up(stack_size + tls + 16, NC_PAGE);
+    const uint32_t size = nc_align_up(stack_size + FX_SAVE_AREA + tls + 16, NC_PAGE);
     uint32_t base;
     if (!nc_ps_stack_alloc(k, size, &base)) {
         return NULL;
     }
     const uint32_t top = base + size;
+    const uint32_t tib = top - FX_SAVE_AREA;
 
     NcVm *vm = k->vm;
+    uint8_t *fx = nc_vm_host(vm, tib);         /* the top page's: a slot may come back used */
+    memset(fx, 0, FX_SAVE_AREA);
+    *(uint16_t *)(fx + FX_CONTROL_WORD) = 0x27F;
+    nc_vm_wr32(vm, tib + FX_MXCSR, 0x1F80);
+    nc_vm_wr32(vm, tib + FX_CR0_NPX_STATE, NPX_STATE_NOT_LOADED);
     uint8_t *kt = nc_vm_host(vm, et);
     kt[KT_TYPE] = THREAD_OBJECT;
     kt[KT_SIZE] = KTHREAD_SIZE / 4;
+    kt[KT_NPX_STATE] = NPX_STATE_NOT_LOADED;
     list_init(vm, et + KT_WAIT_LIST);
     list_init(vm, et + KT_MUTANT_LIST);
     list_init(vm, et + KT_APC_LISTS);
     list_init(vm, et + KT_APC_LISTS + 8);
     nc_vm_wr32(vm, et + KT_STACK_BASE, top);
     nc_vm_wr32(vm, et + KT_STACK_LIMIT, base);
-    nc_vm_wr32(vm, et + KT_KERNEL_STACK, (top - tls) & ~15u);
-    nc_vm_wr32(vm, et + KT_TLS_DATA, tls ? top - tls : 0);
+    nc_vm_wr32(vm, et + KT_KERNEL_STACK, (tib - tls) & ~15u);
+    nc_vm_wr32(vm, et + KT_TLS_DATA, tls ? tib - tls : 0);
     if (tls >= 4) {
-        nc_vm_wr32(vm, top - tls, top - tls + 4);
+        nc_vm_wr32(vm, tib - tls, tib - tls + 4);
     }
     kt[KT_PRIORITY] = DEFAULT_PRIORITY;
     kt[KT_BASE_PRIORITY] = DEFAULT_PRIORITY;
@@ -198,16 +222,44 @@ static NcThread *thread_create(NcKernel *k, uint32_t stack_size, uint32_t tls_si
     t->priority = DEFAULT_PRIORITY;
     t->stack_base = top;
     t->stack_limit = base;
+    t->tib_base = tib;
+    t->frame_top = (tib - tls) & ~15u;
     t->exception_list = 0xFFFFFFFFu;
     nc_vm_wr32(vm, et + ET_UNIQUE_THREAD, t->id);
     return t;
+}
+
+/* After a state saved before the FX save area (THRD v1): its threads' frames
+ * sit where they were, 0x210 bytes nearer their stacks' tops than the
+ * console has them. A page over each such stack, zeroed, gives a title's
+ * reads past the top what the save area gives them there (Silent Hill 2's
+ * main thread reads 12 bytes over its top loading a room); it goes with the
+ * stack (the scheduler's free of a terminated thread). Nothing else is ever
+ * there: the region's slots begin with their guards. */
+void nc_ps_old_stacks(NcKernel *k)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < NC_MAX_THREADS; i++) {
+        const NcThread *t = &k->threads[i];
+        if (t->state == NC_T_FREE || t->tib_base || t->stack_base >= NC_GPU_WINDOW ||
+            nc_vm_phys(k->vm, t->stack_base) != UINT32_MAX) {
+            continue;
+        }
+        if (nc_vm_alloc_at(k->vm, t->stack_base, NC_PAGE, NULL)) {
+            memset(nc_vm_host(k->vm, t->stack_base), 0, NC_PAGE);
+            n++;
+        }
+    }
+    if (n) {
+        nc_log("hakuX-native", "ps: %u threads from a state without the FX save area: a page over each stack", n);
+    }
 }
 
 /* KPCR fields that follow the running thread. */
 static void pcr_enter(NcKernel *k, NcThread *t)
 {
     nc_vm_wr32(k->vm, k->kpcr_va + PCR_EXCEPTION_LIST, t->exception_list);
-    nc_vm_wr32(k->vm, k->kpcr_va + PCR_STACK_BASE, t->stack_base);
+    nc_vm_wr32(k->vm, k->kpcr_va + PCR_STACK_BASE, t->tib_base ? t->tib_base : t->stack_base);
     nc_vm_wr32(k->vm, k->kpcr_va + PCR_STACK_LIMIT, t->stack_limit);
     nc_vm_wr32(k->vm, k->kpcr_va + PCR_CURRENT_THREAD, t->ethread);
 }
@@ -220,7 +272,7 @@ NcThread *nc_kernel_boot_thread(NcKernel *k, NcCpu *cpu, uint32_t entry, uint32_
         return NULL;
     }
     nc_vm_wr32(k->vm, t->ethread + ET_START_ADDRESS, entry);
-    uint32_t esp = t->stack_base - 16 - 4;
+    uint32_t esp = t->frame_top - 16 - 4;
     nc_vm_wr32(k->vm, esp, k->thread_return_va);
     nc_context_init(cpu, &t->ctx, entry, esp);
     t->state = NC_T_RUNNING;
@@ -259,6 +311,68 @@ static uint64_t quantum_ns(NcKernel *k)
     return (uint64_t)(q ? q : 60) * 1000000u / 3;
 }
 
+/* A Chihiro game's ready thread starved of the CPU for STARVE_NS runs once at
+ * priority 15, as NT's balance set manager boosts one ready that long
+ * (KiScanReadyQueues): Virtua Cop 3 (a disc) on its first boot raised its
+ * CPU-load counter to priority 10 to spin, while the main thread (15) waited
+ * for a critical section handed to a priority 8 thread that never ran, so
+ * the flag that stops the counter was never set. Chihiro mode only: a
+ * retail title's scheduling stays as it was. Not in savestates (Chihiro
+ * mode has none); g_boosted holds the priority a boosted thread goes back to. */
+#define STARVE_NS 1000000000ull
+static uint64_t g_ready_since[NC_MAX_THREADS];
+static int g_boosted[NC_MAX_THREADS];
+static bool g_boost_init;
+
+/* Boosts the threads ready and unrun for STARVE_NS; true if one was. */
+static bool starve_boost(NcKernel *k, uint64_t now)
+{
+    if (!nc_chihiro_enabled()) {
+        return false;
+    }
+    if (!g_boost_init) {
+        for (unsigned i = 0; i < NC_MAX_THREADS; i++) {
+            g_boosted[i] = -1;
+        }
+        g_boost_init = true;
+    }
+    bool any = false;
+    for (unsigned i = 0; i < k->threads_hi; i++) {
+        NcThread *t = &k->threads[i];
+        if (t->state != NC_T_READY || t->suspend || t == k->isr_thread || t == k->dpc_thread ||
+            t->priority >= 15) {
+            g_ready_since[i] = 0;
+            continue;
+        }
+        if (!g_ready_since[i]) {
+            g_ready_since[i] = now;
+        } else if (now - g_ready_since[i] >= STARVE_NS && g_boosted[i] < 0) {
+            static unsigned s_logged;
+            if (s_logged++ < 16) {
+                nc_log("hakuX-native", "ps: t%u (priority %d) ready %.1f s without running: priority 15 for a turn",
+                       t->id, t->priority, (now - g_ready_since[i]) / 1e9);
+            }
+            g_boosted[i] = t->priority;
+            t->priority = 15;
+            any = true;
+        }
+    }
+    return any;
+}
+
+/* The thread waits or its quantum ran out: a boost ends (unless the title set
+ * its priority meanwhile). */
+static void starve_unboost(NcKernel *k, NcThread *t)
+{
+    const unsigned i = (unsigned)(t - k->threads);
+    if (g_boost_init && g_boosted[i] >= 0) {
+        if (t->priority == 15) {
+            t->priority = g_boosted[i];
+        }
+        g_boosted[i] = -1;
+    }
+}
+
 /* Threads of one priority share the CPU in slices. Without them a thread
  * polling at that priority kept it for good once interrupts handed it back:
  * Bink's scheduler in Halo spins on a zero-timeout wait for a task mutex the
@@ -268,6 +382,12 @@ void nc_ps_slice_end(NcKernel *k, uint64_t now)
     NcThread *cur = k->current;
     if (!cur || cur != k->slice_thread || cur->state != NC_T_RUNNING) {
         return; /* an ISR or a DPC runs: the slice ends once its thread is back */
+    }
+    if (g_boost_init && g_boosted[cur - k->threads] >= 0) {
+        cur->slice_expired = true;      /* a boost lasts one quantum */
+        k->resched = true;
+        k->slice_due_ns = 0;
+        return;
     }
     for (unsigned i = 0; i < k->threads_hi; i++) {
         const NcThread *t = &k->threads[i];
@@ -279,6 +399,9 @@ void nc_ps_slice_end(NcKernel *k, uint64_t now)
             g_nc_sched.slices++;
             return;
         }
+    }
+    if (starve_boost(k, now)) {
+        k->resched = true;              /* a boosted thread may outrank it now */
     }
     cur->slice_used_ns = 0;
     cur->slice_start_ns = now;
@@ -318,6 +441,16 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
      * ran out goes to the back with a new one; one that waits gets a new one
      * and its place when it is ready again. */
     const uint64_t now = nc_ke_now_ns();
+    /* At DISPATCH_LEVEL a thread isn't preempted (its quantum, a readied
+     * thread): it runs on until it lowers the IRQL or waits. Only an ISR
+     * comes in between. A switch here hands its IRQL to the next thread. */
+    uint8_t *irql = nc_vm_host(k->vm, k->kpcr_va + 0x24);
+    const bool pinned = cur && cur->state == NC_T_RUNNING && !cur->suspend && cur != k->isr_thread &&
+                        cur != k->dpc_thread && !k->in_isr && !k->in_dpc && *irql >= 2;
+    if (cur && cur != k->isr_thread && cur != k->dpc_thread &&
+        (cur->state != NC_T_RUNNING || cur->slice_expired)) {
+        starve_unboost(k, cur);         /* it waits, ends, or its quantum is over (not preempted) */
+    }
     if (cur && cur->state == NC_T_RUNNING) {
         if (cur->slice_expired) {
             cur->ready_seq = ++k->ready_clock;
@@ -341,6 +474,22 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
 
     k->force_switch = false;
 
+    /* A thread that waits raised (the Chihiro's Sega USB driver waits for its
+     * transfer at DISPATCH_LEVEL), or suspends itself so, keeps its IRQL; the
+     * CPU drops to PASSIVE_LEVEL while it is off, as the kernel's idle loop drains the DPCs
+     * whatever IRQL the waiter had, or the DPC that ends the wait never runs. */
+    if (cur && !pinned && cur->state != NC_T_TERMINATED && cur != k->isr_thread && cur != k->dpc_thread &&
+        !k->in_isr && !k->in_dpc && *irql > 0) {
+        static unsigned s_logged;
+        if (s_logged++ < 8) {
+            nc_log("hakuX-native", "ps: thread t%u leaves the CPU (state %d%s) at IRQL %u: lowered meanwhile", cur->id,
+                   cur->state, cur->suspend ? ", suspended" : "", *irql);
+        }
+        cur->wait_irql = *irql;
+        cur->has_wait_irql = true;
+        *irql = 0;
+    }
+
     /* Code an ISR interrupted above DISPATCH_LEVEL continues first. Then the
      * highest priority ready thread, round-robin after the current one. When
      * every thread waits, the guest CPU idles until the next timeout, timer
@@ -348,18 +497,23 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
     const unsigned start = cur ? (unsigned)(cur - k->threads) + 1 : 0;
     NcThread *next = NULL;
     uint64_t idle_since = 0;
+    bool clock_first = false;   /* nothing ready behind the interrupt work: the clock after all */
     for (;;) {
         bool fired;
-        const uint64_t timer_due = nc_timer_poll(k, &fired);
         nc_io_poll(k); /* a disc read done sets the event a thread waits on */
         nc_intr_dispatch(k, true);
         nc_dpc_dispatch(k);
-        uint64_t deadline = nc_ke_check_waits(k);
+        /* the ISR or DPC readied runs before timeouts fall due (nc_intr_ahead) */
+        const bool clock = clock_first || !nc_intr_ahead(k);
+        const uint64_t timer_due = clock ? nc_timer_poll(k, &fired) : 0;
+        uint64_t deadline = clock ? nc_ke_check_waits(k) : 0;
         if (timer_due && (!deadline || timer_due < deadline)) {
             deadline = timer_due;
         }
         if (k->resume_first && k->resume_first->state == NC_T_READY && !k->in_isr) {
             next = k->resume_first;
+        } else if (pinned && !(k->isr_thread && k->isr_thread->state == NC_T_READY)) {
+            next = cur;
         } else {
             for (unsigned n = 0; n < NC_MAX_THREADS; n++) {
                 NcThread *t = &k->threads[(start + n) % NC_MAX_THREADS];
@@ -378,6 +532,10 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
         if (next) {
             break;
         }
+        if (!clock) {
+            clock_first = true;
+            continue;
+        }
         /* Idle. With no timeout pending only an interrupt can wake a thread:
          * give up after a while without one. Paused meanwhile, here it
          * waits (the pause's wake brings it round). */
@@ -394,6 +552,7 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
         nc_irq_idle_wait(deadline ? nc_ke_host_ns(deadline) : 0, 1000000000u);    /* on the host's clock */
         nc_ke_update_time(k);
     }
+    const bool was_resume_first = next == k->resume_first;
     if (next == k->resume_first) {
         k->resume_first = NULL;
     }
@@ -404,7 +563,8 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
         /* Off its stack for good: the pages go back (titles start threads per
          * movie and load), the slot can hold a new thread. Its ETHREAD stays,
          * signaled, for whoever still holds a handle. */
-        for (uint32_t p = cur->stack_limit; p < cur->stack_base; p += NC_PAGE) {
+        const uint32_t end = cur->stack_base + (cur->tib_base ? 0 : NC_PAGE);  /* nc_ps_old_stacks's page */
+        for (uint32_t p = cur->stack_limit; p < end; p += NC_PAGE) {
             const uint32_t pa = nc_vm_phys(k->vm, p);
             if (pa != UINT32_MAX) {
                 nc_vm_unmap(k->vm, p, NC_PAGE); /* unmapped before it can be handed out again */
@@ -414,11 +574,24 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
         nc_ps_stack_free(k, cur->stack_limit, cur->stack_base - cur->stack_limit);
         cur->state = NC_T_FREE;
     }
+    if (next->has_wait_irql) {
+        *irql = next->wait_irql;        /* its wait done, back at the IRQL it waited at */
+        next->has_wait_irql = false;
+    } else if (next != cur && *irql > 0 && !was_resume_first && next != k->isr_thread && next != k->dpc_thread &&
+               !k->in_isr && !k->in_dpc) {
+        /* (an interrupted thread back from its ISR has its own IRQL) */
+        static unsigned s_logged;
+        if (s_logged++ < 12) {
+            nc_log("hakuX-native", "ps: t%u starts at IRQL %u it didn't raise (from t%u, state %d%s)", next->id,
+                   *irql, cur ? cur->id : 0, cur ? (int)cur->state : -1, pinned ? ", pinned" : "");
+        }
+    }
     nc_frame_load(f, &next->ctx);
     next->fresh = false;
     pcr_enter(k, next);
     k->current = next;
     next->state = NC_T_RUNNING;
+    g_ready_since[next - k->threads] = 0;
     next->run_seq = next->ready_seq;    /* its place, kept if it is switched out */
     next->ready_seq = 0;
     if (next != k->isr_thread && next != k->dpc_thread) {
@@ -454,7 +627,7 @@ static uint64_t PsCreateSystemThreadEx(NcKernel *k, NcFrame *f, const uint32_t *
         return NC_STATUS_INSUFFICIENT_RESOURCES;
     }
     nc_vm_wr32(k->vm, t->ethread + ET_START_ADDRESS, a[5]);
-    uint32_t esp = nc_vm_rd32(k->vm, t->ethread + KT_KERNEL_STACK) - 16;
+    uint32_t esp = t->frame_top - 16;
     uint32_t eip;
     if (a[9]) {
         esp -= 12;

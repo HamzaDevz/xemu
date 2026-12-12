@@ -94,6 +94,9 @@ class PerGameSettingsActivity : AppCompatActivity() {
           SettingOption("1", R.string.settings_resolution_scale_1x),
           SettingOption("2", R.string.settings_resolution_scale_2x),
           SettingOption("3", R.string.settings_resolution_scale_3x),
+          SettingOption("4", R.string.settings_resolution_scale_4x),
+          SettingOption("5", R.string.settings_resolution_scale_5x),
+          SettingOption("6", R.string.settings_resolution_scale_6x),
         ),
       ),
       SettingField(
@@ -105,6 +108,7 @@ class PerGameSettingsActivity : AppCompatActivity() {
           SettingOption("0", R.string.settings_display_mode_stretch),
           SettingOption("1", R.string.settings_display_mode_4_3),
           SettingOption("2", R.string.settings_display_mode_16_9),
+          SettingOption("3", R.string.settings_display_mode_auto),
         ),
       ),
       SettingField(
@@ -248,16 +252,11 @@ class PerGameSettingsActivity : AppCompatActivity() {
     val savedOverrides = PerGameSettingsManager.loadOverrides(this, relativePath)
     bindFields(savedOverrides)
 
+    // Every pick is saved as it is made (bindFields); this puts them all back on Use Global.
     findViewById<MaterialButton>(R.id.btn_per_game_settings_clear).setOnClickListener {
       PerGameSettingsManager.clearOverrides(this, relativePath)
+      bindFields(emptyMap())
       Toast.makeText(this, R.string.per_game_settings_cleared, Toast.LENGTH_SHORT).show()
-      finish()
-    }
-
-    findViewById<MaterialButton>(R.id.btn_per_game_settings_save).setOnClickListener {
-      PerGameSettingsManager.saveOverrides(this, relativePath, fieldSelections)
-      Toast.makeText(this, R.string.per_game_settings_saved, Toast.LENGTH_SHORT).show()
-      finish()
     }
   }
 
@@ -270,6 +269,7 @@ class PerGameSettingsActivity : AppCompatActivity() {
       dropdown.setAdapter(ArrayAdapter(this, android.R.layout.simple_list_item_1, labels))
       dropdown.setOnItemClickListener { _, _, position, _ ->
         fieldSelections[field.key] = field.options[position].value
+        PerGameSettingsManager.saveOverrides(this, relativePath, fieldSelections)
       }
 
       val selectedValue = savedOverrides[field.key]
@@ -305,7 +305,7 @@ class PerGameSettingsActivity : AppCompatActivity() {
       "setting_filtering" -> prefs.getString(key, "linear") ?: "linear"
       "setting_vsync" -> prefs.getBoolean(key, false).toString()
       "setting_surface_scale" -> prefs.getInt(key, 1).toString()
-      "setting_display_mode" -> prefs.getInt(key, 0).toString()
+      "setting_display_mode" -> prefs.getInt(key, 3).toString()
       OrientationPreferences.PREF_GAME_ORIENTATION ->
         prefs.getString(
           key,

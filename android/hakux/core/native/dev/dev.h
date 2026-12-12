@@ -18,6 +18,8 @@ void nc_dev_nv2a_refresh(unsigned hz);
 /* The video mode's frame buffer pitch and format (AvSetDisplayMode): the
  * push-buffer decoder's display size. */
 void nc_dev_nv2a_display_mode(uint32_t pitch, uint32_t xfmt, unsigned hz);
+/* AvSetDisplayMode's frame buffer: the kernel writes it to PCRTC_START, as a flip does */
+void nc_dev_nv2a_display_start(uint32_t pa);
 /* A mod's vblank: n times the video mode's rate (1-4; before the title boots). */
 void nc_dev_nv2a_vblank_multiply(unsigned n);
 /* A vsync of the panel the frames are shown on (host monotonic ns, the
@@ -40,10 +42,19 @@ void nc_dev_apu_init(struct NcVm *vm);
 void nc_dev_apu_spin_wait(const uint32_t *word);
 /* aci.c: the AC'97 audio codec interface (0xFEC00000, IRQ 6). */
 void nc_dev_aci_init(struct NcVm *vm);
+/* nvnet.c: the Ethernet controller (0xFEF00000, IRQ 4), System Link. Its wire,
+ * before init: "bind_ip:port,remote_ip:port", the app's relay ("": none, the
+ * cable out). link_up: whether it has one (PhyGetLinkState). */
+void nc_dev_nvnet_set_lan(const char *spec);
+void nc_dev_nvnet_init(struct NcVm *vm);
+bool nc_dev_nvnet_link_up(void);
 
 /* x86 I/O ports (IN/OUT); bytes is 1, 2 or 4. */
 uint32_t nc_port_in(uint16_t port, unsigned bytes);
 void nc_port_out(uint16_t port, unsigned bytes, uint32_t value);
+/* Aspect ratio currently signalled by the guest video output. */
+bool nc_dev_av_widescreen(void);
+void nc_dev_av_set_widescreen(bool widescreen);
 
 #ifdef __cplusplus
 }

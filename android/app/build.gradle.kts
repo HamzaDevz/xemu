@@ -61,7 +61,40 @@ val buildHakuxCore by tasks.registering(Exec::class) {
   doFirst { environment("ANDROID_NDK_HOME", ndkDir.get().asFile.absolutePath) }
   inputs.dir(rootProject.file("hakux/core"))
   inputs.file(script)
+  /* System Link's relay, built into the core too (hakux/core/native/cmake/app.cmake) */
+  inputs.file(file("src/main/cpp/xemu_lan.cpp"))
+  inputs.file(file("src/main/cpp/xemu_lan.h"))
+  /* CHD disc images, read by the core too (hakux/core/native/CMakeLists.txt) */
+  inputs.file(file("src/main/cpp/x1box_chd.c"))
+  inputs.file(file("src/main/cpp/x1box_chd.h"))
   outputs.file(File(hakuxJniLibs, "arm64-v8a/libhakuxcore.so"))
+}
+
+/* hakuX's mods (android/hakux/mods: XBE patches per disc release, mods/README.md),
+ * packed as assets/mods for the core's mods menu; the README stays out. A generated
+ * assets folder of each variant (androidComponents below), so every task that reads
+ * assets (merging, lint) depends on it. */
+abstract class SyncHakuxModsTask : DefaultTask() {
+  @get:InputDirectory
+  abstract val modsDir: DirectoryProperty
+
+  @get:OutputDirectory
+  abstract val outputDir: DirectoryProperty
+
+  @get:Inject
+  abstract val fs: FileSystemOperations
+
+  @TaskAction
+  fun sync() {
+    fs.sync {
+      from(modsDir) { exclude("README.md") }
+      into(outputDir.dir("mods"))
+    }
+  }
+}
+
+val syncHakuxMods by tasks.registering(SyncHakuxModsTask::class) {
+  modsDir.set(rootProject.layout.projectDirectory.dir("hakux/mods"))
 }
 
 android {
@@ -82,8 +115,8 @@ android {
     minSdk = 29
     targetSdk = 36
 
-    versionCode = 32
-    versionName = "1.3.1"
+    versionCode = 35
+    versionName = "1.3.4"
 
     ndk {
       abiFilters += listOf("arm64-v8a")
@@ -228,6 +261,7 @@ dependencies {
   implementation("androidx.constraintlayout:constraintlayout:2.1.4")
   implementation("androidx.documentfile:documentfile:1.0.1")
   implementation("androidx.recyclerview:recyclerview:1.3.2")
+  implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
   implementation("io.coil-kt:coil:2.7.0")
   implementation("com.google.android.material:material:1.12.0")
 }
@@ -245,6 +279,9 @@ androidComponents {
        function names -- the profile variant, and debug -- and strip release. */
     if (variant.buildType != "release") {
       variant.packaging.jniLibs.keepDebugSymbols.add("**/*.so")
+    }
+    if (hakuxCoreEnabled) {
+      variant.sources.assets?.addGeneratedSourceDirectory(syncHakuxMods, SyncHakuxModsTask::outputDir)
     }
   }
 }

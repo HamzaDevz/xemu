@@ -40,6 +40,12 @@ uint64_t nc_irq_cpu_ns(void);
  * slept or blocked. */
 uint64_t nc_irq_rise_delay_ns(unsigned line);
 uint64_t nc_irq_delay_ns(void);
+/* An edge-triggered line (the PIC's, not a PCI device's): it interrupts once
+ * per rise, taken down when the kernel delivers it (nc_irq_delivered). A
+ * Chihiro's media board raises IRQ 10 so; level-triggered, its ISR, which
+ * leaves the line to its DPC, ran again and again and the DPC never did. */
+void nc_irq_set_edge(unsigned line, bool edge);
+void nc_irq_delivered(unsigned line);
 /* Unmasks (on) or masks a line: KeConnectInterrupt / KeDisconnectInterrupt. */
 void nc_irq_enable(unsigned line, bool on);
 /* Blocks until a line is asserted, work is posted, or the host monotonic
@@ -58,6 +64,12 @@ bool nc_irq_take_work(void);
 void nc_pause_set(bool on);
 bool nc_paused(void);
 void nc_pause_wait(void);
+/* Fast-forward: the guest's time runs speed times real time (1: normal), the
+ * app's from any thread. The guest's CPU takes it up at its next kernel entry
+ * (the kernel's time and RDTSC); the devices that keep time on their own
+ * (vblanks, the APU, AC97) read nc_speed. */
+void nc_speed_request(unsigned speed);
+unsigned nc_speed(void);
 /* Savestates: a device thread that waits in nc_pause_wait registers once
  * (its name for the logs); nc_pause_quiesce waits, paused, until every
  * registered thread is there (false after timeout_ns: *who names one that

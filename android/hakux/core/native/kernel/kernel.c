@@ -38,13 +38,39 @@ static const NcKExport *k_by_ordinal[NC_KORDINAL_MAX];
 #define K_IDT      0x11000u /* 256 gates of 8 bytes */
 #define K_FAST     0x12000u /* exports run as guest code (install_fast_paths) */
 #define K_FAST_END 0x13000u
+_Static_assert(K_FAST_END <= NC_KERNEL_SIZE, "kernel code fits in reserved physical RAM");
 
-/* Kernel pool: starts with 512 KiB of high physical RAM below the top
- * reserve (D3D claims GPU instance memory at the top; low RAM is the
- * title's), reached through the contiguous window, and grows as needed
- * (pool.c), as the Xbox kernel's does: a fixed 4 MiB left titles that size
- * their caches by free memory (Forza) 3 MiB short. */
-#define POOL_SIZE  0x00080000u
+/* Kernel pool: starts with one 64 KiB chunk of physical RAM, reached through
+ * the contiguous window, and grows a chunk at a time as needed (pool.c), as
+ * the Xbox kernel's takes pages as it needs them: what it holds unused is
+ * the title's memory on the console. A fixed 4 MiB left titles that size
+ * their caches by free memory (Forza) 3 MiB short; 512 KiB, ~35 KiB of it
+ * used, left Amped 2 188 KiB short of the 1.4 MiB block its first level's
+ * load asks for (its heap took the rest at boot): the call failed and it
+ * wrote through the null pointer. The first chunk sits just above the
+ * kernel, where the Xbox kernel's own memory ends: titles lay out physical
+ * memory at fixed addresses from there (Halo, from 0x61000) and below the
+ * top MiB (Burnout 2, 0x2377000-0x3F00000 in 73 blocks at start), and a
+ * chunk 512 KiB under the top reserve stood in Burnout 2's 6.25 MiB block:
+ * the call failed and its traffic data, pointers baked for those
+ * addresses, faulted at the first race's load. The pool's later chunks
+ * still come from the top (nc_vm_alloc_phys_high): one taken before a title
+ * lays out its memory there would stand in it the same way. */
+#define POOL_SIZE  0x00010000u
+#define POOL_BASE  (NC_KERNEL_PA + NC_KERNEL_SIZE)
+_Static_assert(POOL_BASE + POOL_SIZE <= 0x61000, "the pool's first range under Halo's fixed block");
+
+/* A savestate is loading: the pool's first range where the boot that made
+ * it put it (the 64 KiB under its process object, whose address
+ * nc_kern_state_load checks): states saved before KERN v3, and the ones
+ * saved since by a run that loaded one, have it 512 KiB under the top
+ * reserve. 0: POOL_BASE. */
+static uint32_t g_pool_at;
+
+void nc_kernel_pool_for(uint32_t kprocess)
+{
+    g_pool_at = kprocess >= NC_CONTIG_WINDOW ? (kprocess - NC_CONTIG_WINDOW) & ~(POOL_SIZE - 1) : 0;
+}
 
 const NcKExport *nc_kernel_export(unsigned ordinal)
 {
@@ -367,6 +393,15 @@ bool nc_kernel_init(NcKernel *k, NcVm *vm)
                NC_KERNEL_PA + NC_KERNEL_SIZE);
         return false;
     }
+    /* The GPU's instance memory is the top of RAM, under the pad
+     * MmClaimGpuInstanceMemory reports; D3D ends its push buffer's DMA object
+     * below it. Kept from every allocation from the start, as the kernel's is:
+     * Maximum Tune allocates its push buffer before it claims the GPU's
+     * memory, got the top page, and its last packets ran past the object. */
+    if (!nc_vm_claim_phys(vm, vm->ram_size - NC_GPU_INSTANCE_PAD, NC_GPU_INSTANCE_PAD)) {
+        nc_log("hakuX-native", "kernel: the GPU's instance memory is taken");
+        return false;
+    }
     uint8_t *km = nc_vm_host(vm, NC_KERNEL_VA);
     memset(km, 0, NC_KERNEL_SIZE);
     memset(km + K_STUBS, 0xCC, K_DATA - K_STUBS);
@@ -458,9 +493,14 @@ bool nc_kernel_init(NcKernel *k, NcVm *vm)
         nc_wr32(km + K_IDT + 8 * v + 4, (k->trap_va & 0xFFFF0000u) | 0x8E00u);
     }
 
-    /* The pool's first range comes from high RAM (below the top reserve):
-     * low RAM is the title's (nc_vm_alloc_at). */
-    const uint32_t pool_pa = nc_vm_alloc_phys_ex(vm, POOL_SIZE, 0, vm->ram_size - NC_TOP_RESERVE, NC_PAGE, true);
+    /* The pool's first range just above the kernel (POOL_BASE), or for a
+     * state, where its boot made it, so that the objects made at boot are
+     * where the state's are. */
+    const uint32_t pool_lo = g_pool_at ? g_pool_at : POOL_BASE;
+    uint32_t pool_pa = nc_vm_alloc_phys_ex(vm, POOL_SIZE, pool_lo, pool_lo + POOL_SIZE, NC_PAGE, false);
+    if (pool_pa == UINT32_MAX) {
+        pool_pa = nc_vm_alloc_phys_ex(vm, POOL_SIZE, 0, vm->ram_size - NC_TOP_RESERVE, NC_PAGE, true);
+    }
     if (pool_pa == UINT32_MAX) {
         return false;
     }
@@ -684,7 +724,7 @@ static void stats_tick(NcKernel *k)
            g_nc_sched.dpc_wait_max_ns / 1e6, g_nc_sched.dpc_run_max_ns / 1e6,
            (unsigned long long)g_nc_sched.dpc_slow, top);
     {
-        static uint64_t cr, di, mm;
+        static uint64_t cr, di, mm, ua;
         char ms[240];
         uint32_t fe[6], fn[6];
         const unsigned nf = nc_mmio_fault_top(fe, fn, 6);
@@ -704,12 +744,15 @@ static void stats_tick(NcKernel *k)
         }
         const uint64_t ncr = __atomic_load_n(&g_nc_faults_callret, __ATOMIC_RELAXED),
                        ndi = __atomic_load_n(&g_nc_faults_dirty, __ATOMIC_RELAXED),
-                       nmm = __atomic_load_n(&g_nc_faults_mmio, __ATOMIC_RELAXED);
+                       nmm = __atomic_load_n(&g_nc_faults_mmio, __ATOMIC_RELAXED),
+                       nua = __atomic_load_n(&g_nc_faults_unaligned, __ATOMIC_RELAXED);
         nc_log("hakuX-native-stats", "host faults per s: call-return %.0f dirty pages %.0f (pages%s) mmio %.0f "
-               "(eips%s)", (double)(ncr - cr) / s, (double)(ndi - di) / s, ds, (double)(nmm - mm) / s, ms);
+               "(eips%s) unaligned atomics %.0f", (double)(ncr - cr) / s, (double)(ndi - di) / s, ds,
+               (double)(nmm - mm) / s, ms, (double)(nua - ua) / s);
         cr = ncr;
         di = ndi;
         mm = nmm;
+        ua = nua;
     }
     commits_seen = k->vm_commits;
     decommits_seen = k->vm_decommits;
@@ -956,6 +999,9 @@ static void clock_tick(NcKernel *k)
 {
     if (!k->timer_due_ns && !k->wait_due_ns && !k->slice_due_ns) {
         return;
+    }
+    if (nc_intr_ahead(k)) {
+        return;     /* the next entry after it */
     }
     /* Nothing due for a while by the published time: no clock read (one a
      * kernel entry otherwise, something being armed nearly always). Each due
@@ -1514,6 +1560,34 @@ void nc_kernel_pause_point(NcKernel *k, NcFrame *f, bool idle)
     }
     const uint64_t ns = nc_ke_pause_end();
     nc_log("hakuX-native", "resumed after %.1f s: the guest's time leaves it out", ns / 1e9);
+    nc_kernel_speed_restart();
+}
+
+/* Fast-forward (nc_speed): the guest's time at that speed, the kernel's
+ * (nc_ke_set_speed) and RDTSC's. FEX counts RDTSC at the host counter's
+ * rate, so each entry moves it on by what the speed adds to the host cycles
+ * since the last one: between entries it runs at 1x, and it never goes
+ * back. g_speed_c: the host cycles at the last entry (0: start over). */
+static uint64_t g_speed_c;
+
+void nc_kernel_speed_restart(void)
+{
+    g_speed_c = 0;
+}
+
+static void speed_point(NcKernel *k)
+{
+    const unsigned sp = nc_speed();
+    nc_ke_set_speed(sp);
+    if (sp == 1 || !k->cpu) {
+        g_speed_c = 0;
+        return;
+    }
+    const uint64_t c = nc_cpu_host_cycles();
+    if (g_speed_c) {
+        nc_cpu_cycle_offset_add(k->cpu, (uint64_t)0 - (c - g_speed_c) * (sp - 1));
+    }
+    g_speed_c = c;
 }
 
 /* The samplers tell a kernel call or an HLE hook (set) from FEX itself. */
@@ -1521,6 +1595,7 @@ bool nc_kernel_sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
 {
     g_nc_in_sysop = 1;
     nc_kernel_pause_point(opaque, f, false);
+    speed_point(opaque);
     nc_ke_time_enter();
     if (g_slow_sysops < 0) {
         const char *e = getenv("NC_IRQ_SCHED");

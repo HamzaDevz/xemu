@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.InputDevice
@@ -57,6 +58,9 @@ class MainActivity : SDLActivity(), InputManager.InputDeviceListener {
     private const val TOTAL_SNAPSHOT_SLOTS = 10
     private const val TAG = "MainActivity"
     private const val EXIT_WATCHDOG_MS = 8000L
+    private const val HOTKEY_EXIT_CONFIRM_MS = 2000L
+    /* xemu has no speed control, so no fast forward */
+    private val XEMU_HOTKEYS = ControllerHotkeys.Action.entries - ControllerHotkeys.Action.FAST_FORWARD
     private const val LAN_EVENT_POLL_MS = 1000L
   }
 
@@ -100,6 +104,9 @@ class MainActivity : SDLActivity(), InputManager.InputDeviceListener {
   private var startButtonDown = false
   private var selectButtonDown = false
   private var comboTriggered = false
+  private val hotkeys by lazy { ControllerHotkeys.Matcher(ControllerHotkeys.load(this), ::runHotkey) }
+  private var hotkeySnapshotBusy = false
+  private var exitHotkeyArmedAt = 0L
   private var suspendedByLifecycle = false
   private var resumeEmulationOnMenuDismiss = false
   private var startupSnapshotSlot: Int? = null
@@ -213,6 +220,7 @@ class MainActivity : SDLActivity(), InputManager.InputDeviceListener {
       // triggers can stay "pressed" if the touch UP event is never delivered.
       onScreenController?.resetAllInputs()
       controllerBridge?.reset()
+      hotkeys.reset()
     }
   }
 
@@ -277,10 +285,53 @@ class MainActivity : SDLActivity(), InputManager.InputDeviceListener {
       return true
     }
 
+    if (isGamepadKeyEvent(event) && !isEditingTouchLayout() && hotkeys.onKey(event)) {
+      return true
+    }
     if (handleGamepadExitCombo(event)) {
       return true
     }
     return super.dispatchKeyEvent(event)
+  }
+
+  override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+    hotkeys.onMotion(event)
+    return super.dispatchGenericMotionEvent(event)
+  }
+
+  private fun runHotkey(action: ControllerHotkeys.Action) {
+    if (pendingCloseAction != PendingCloseAction.NONE) {
+      return
+    }
+    when (action) {
+      ControllerHotkeys.Action.MENU -> showInGameMenu()
+      ControllerHotkeys.Action.SAVE_STATE, ControllerHotkeys.Action.LOAD_STATE -> {
+        if (hotkeySnapshotBusy) {
+          return
+        }
+        // Same route as the menu's slot list: paused, then resumed once done.
+        hotkeySnapshotBusy = true
+        nativePauseEmulation()
+        runSnapshotOperation(ControllerHotkeys.slot(this), action == ControllerHotkeys.Action.SAVE_STATE) {
+          hotkeySnapshotBusy = false
+        }
+      }
+      ControllerHotkeys.Action.NEXT_SLOT, ControllerHotkeys.Action.PREVIOUS_SLOT -> {
+        val slot = ControllerHotkeys.stepSlot(this, if (action == ControllerHotkeys.Action.NEXT_SLOT) 1 else -1)
+        Toast.makeText(this, getString(R.string.hotkey_slot_selected, slot), Toast.LENGTH_SHORT).show()
+      }
+      ControllerHotkeys.Action.EXIT_GAME -> {
+        // Twice within the window, so a stray press doesn't end the session.
+        val now = SystemClock.uptimeMillis()
+        if (now - exitHotkeyArmedAt <= HOTKEY_EXIT_CONFIRM_MS) {
+          exitToGameLibrary()
+        } else {
+          exitHotkeyArmedAt = now
+          Toast.makeText(this, R.string.hotkey_exit_confirm, Toast.LENGTH_SHORT).show()
+        }
+      }
+      ControllerHotkeys.Action.FAST_FORWARD -> {}
+    }
   }
 
   override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -371,11 +422,14 @@ class MainActivity : SDLActivity(), InputManager.InputDeviceListener {
   private fun setupSystemLink() {
     val prefs = getSharedPreferences("x1box_prefs", MODE_PRIVATE)
     val mode = prefs.getString(SystemLink.PREF_MODE, SystemLink.MODE_OFF)
-    if (mode != SystemLink.MODE_HOST && mode != SystemLink.MODE_JOIN) return
-    lanHostAddress = prefs.getString(SystemLink.PREF_HOST, "").orEmpty()
-    if (mode == SystemLink.MODE_HOST) {
+    if (mode != SystemLink.MODE_HOST && mode != SystemLink.MODE_JOIN && mode != SystemLink.MODE_AUTO &&
+      mode != SystemLink.MODE_KAI) return
+    lanHostAddress = prefs.getString(
+      if (mode == SystemLink.MODE_KAI) SystemLink.PREF_KAI_HOST else SystemLink.PREF_HOST, "",
+    ).orEmpty()
+    if (mode == SystemLink.MODE_HOST || mode == SystemLink.MODE_AUTO) {
       // Wi-Fi drivers may filter broadcast frames to save power, and the
-      // "Find" probes from joining devices are broadcasts.
+      // "Find" probes from joining devices are broadcasts (Auto may host).
       val wifi = applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager
       lanMulticastLock = wifi?.createMulticastLock("x1box-system-link")?.apply {
         setReferenceCounted(false)
@@ -495,12 +549,15 @@ class MainActivity : SDLActivity(), InputManager.InputDeviceListener {
     hostView.postDelayed({
       Thread {
         val ok = nativeLoadSnapshot(slotName(slot))
+        val why = if (ok) null else runCatching { nativeLastSnapshotError() }.getOrNull()
         runOnUiThread {
           if (ok) {
             writeSnapshotTitleFallback(slot)
           }
           val msg = if (ok) {
             getString(R.string.snapshot_loaded, slot)
+          } else if (!why.isNullOrBlank()) {
+            getString(R.string.snapshot_failed_reason, slot, why)
           } else {
             getString(R.string.snapshot_load_failed, slot)
           }
@@ -704,6 +761,7 @@ class MainActivity : SDLActivity(), InputManager.InputDeviceListener {
 
   private external fun nativeSaveSnapshot(name: String): Boolean
   private external fun nativeLoadSnapshot(name: String): Boolean
+  private external fun nativeLastSnapshotError(): String?
   private external fun nativeRebootSystem()
   private external fun nativeGetFps(): Int
   private external fun nativePollLanEvent(): Long
@@ -896,14 +954,17 @@ class MainActivity : SDLActivity(), InputManager.InputDeviceListener {
       .show()
   }
 
-  private fun runSnapshotOperation(slot: Int, save: Boolean) {
+  private fun runSnapshotOperation(slot: Int, save: Boolean, onDone: () -> Unit = {}) {
     Thread {
       val ok = if (save) nativeSaveSnapshot(slotName(slot)) else nativeLoadSnapshot(slotName(slot))
+      val why = if (ok) null else runCatching { nativeLastSnapshotError() }.getOrNull()
       runOnUiThread {
         if (ok) {
           writeSnapshotTitleFallback(slot)
         }
-        val msg = if (save) {
+        val msg = if (!ok && !why.isNullOrBlank()) {
+          getString(R.string.snapshot_failed_reason, slot, why)
+        } else if (save) {
           if (ok) getString(R.string.snapshot_saved, slot) else getString(R.string.snapshot_save_failed)
         } else {
           if (ok) getString(R.string.snapshot_loaded, slot) else getString(R.string.snapshot_load_failed, slot)
@@ -911,6 +972,7 @@ class MainActivity : SDLActivity(), InputManager.InputDeviceListener {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         hideSystemUI()
         resumeEmulationIfSafe()
+        onDone()
       }
     }.start()
   }
@@ -1019,128 +1081,42 @@ class MainActivity : SDLActivity(), InputManager.InputDeviceListener {
     resumeEmulationOnMenuDismiss = true
 
     val dp = resources.displayMetrics.density
-    val verticalButtonSpacing = (8 * dp).toInt()
-    val horizontalButtonSpacing = (8 * dp).toInt()
     lateinit var dialog: androidx.appcompat.app.AlertDialog
-    data class MenuButtonSpec(
-      val label: String,
-      val resumeAfterDismiss: Boolean = true,
-      val action: () -> Unit,
+    /* resumeAfterDismiss: the menu's dismissal resumes the game (else the action's own dialog does) */
+    class Entry(val item: InGameMenuGrid.Item, val resumeAfterDismiss: Boolean)
+    fun entry(label: String, icon: Int, resumeAfterDismiss: Boolean = false, action: () -> Unit) =
+      Entry(InGameMenuGrid.Item(label, icon, action), resumeAfterDismiss)
+
+    val entries = listOf(
+      entry(getString(R.string.in_game_menu_resume), R.drawable.ic_xemu_play, resumeAfterDismiss = true) {},
+      entry(
+        getString(if (isControllerVisible) R.string.in_game_menu_hide_touch_controls else R.string.in_game_menu_show_touch_controls),
+        R.drawable.ic_menu_touch,
+        resumeAfterDismiss = true,
+      ) { toggleOnScreenController() },
+      entry(getString(R.string.in_game_menu_remap_controller), R.drawable.ic_xemu_gamepad) {
+        ControllerRemap.showEditor(
+          this,
+          hotkeyActions = XEMU_HOTKEYS,
+          onChanged = ::applyControllerRemap,
+          onHotkeysChanged = hotkeys::setBindings,
+          onDismiss = {
+            hideSystemUI()
+            resumeEmulationIfSafe()
+          },
+        )
+      },
+      entry(getString(R.string.in_game_menu_edit_touch_layout), R.drawable.ic_menu_edit) { startTouchLayoutEditor() },
+      entry(getString(R.string.in_game_menu_save_state), R.drawable.ic_menu_save) { showSaveStateDialog() },
+      entry(getString(R.string.in_game_menu_load_state), R.drawable.ic_xemu_history) { showLoadStateDialog() },
+      entry(getString(R.string.in_game_menu_reboot_system), R.drawable.ic_menu_reboot) { showRebootSystemConfirmation() },
+      entry(getString(R.string.in_game_menu_exit_to_library), R.drawable.ic_xemu_grid_view) { exitToGameLibrary() },
+      entry(getString(R.string.in_game_menu_quit_app), R.drawable.ic_menu_power) { quitApp() },
     )
-
-    fun createMenuButton(spec: MenuButtonSpec): MaterialButton {
-      return MaterialButton(
-        this@MainActivity,
-        null,
-        com.google.android.material.R.attr.materialButtonOutlinedStyle
-      ).apply {
-        text = spec.label
-        gravity = Gravity.CENTER
-        textAlignment = View.TEXT_ALIGNMENT_CENTER
-        isSingleLine = false
-        maxLines = 2
-        setOnClickListener {
-          resumeEmulationOnMenuDismiss = spec.resumeAfterDismiss
-          dialog.dismiss()
-          spec.action()
-        }
-      }
-    }
-
-    fun addButtonRow(parent: LinearLayout, vararg specs: MenuButtonSpec) {
-      parent.addView(
-        LinearLayout(this).apply {
-          orientation = LinearLayout.HORIZONTAL
-          // Keep buttons top-aligned when one label wraps to two lines.
-          isBaselineAligned = false
-          layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-          ).also { lp ->
-            lp.bottomMargin = verticalButtonSpacing
-          }
-          specs.forEachIndexed { index, spec ->
-            addView(createMenuButton(spec).apply {
-              layoutParams = LinearLayout.LayoutParams(
-                0,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                1f
-              ).also { lp ->
-                if (index < specs.lastIndex) lp.marginEnd = horizontalButtonSpacing
-              }
-            })
-          }
-        }
-      )
-    }
-
-    val resumeButton = MenuButtonSpec(getString(R.string.in_game_menu_resume)) { /* Resume */ }
-    val touchControlsButton = MenuButtonSpec(
-      if (isControllerVisible) {
-        getString(R.string.in_game_menu_hide_touch_controls)
-      } else {
-        getString(R.string.in_game_menu_show_touch_controls)
-      }
-    ) {
-      toggleOnScreenController()
-    }
-    val remapButton = MenuButtonSpec(
-      getString(R.string.in_game_menu_remap_controller),
-      resumeAfterDismiss = false
-    ) {
-      ControllerRemap.showEditor(
-        this,
-        onChanged = ::applyControllerRemap,
-        onDismiss = {
-          hideSystemUI()
-          resumeEmulationIfSafe()
-        },
-      )
-    }
-    val editTouchLayoutButton = MenuButtonSpec(
-      getString(R.string.in_game_menu_edit_touch_layout),
-      resumeAfterDismiss = false
-    ) {
-      startTouchLayoutEditor()
-    }
-    val saveStateButton = MenuButtonSpec(
-      getString(R.string.in_game_menu_save_state),
-      resumeAfterDismiss = false
-    ) {
-      showSaveStateDialog()
-    }
-    val loadStateButton = MenuButtonSpec(
-      getString(R.string.in_game_menu_load_state),
-      resumeAfterDismiss = false
-    ) {
-      showLoadStateDialog()
-    }
-    val rebootButton = MenuButtonSpec(
-      getString(R.string.in_game_menu_reboot_system),
-      resumeAfterDismiss = false
-    ) {
-      showRebootSystemConfirmation()
-    }
-    val exitToLibraryButton = MenuButtonSpec(
-      getString(R.string.in_game_menu_exit_to_library),
-      resumeAfterDismiss = false
-    ) {
-      exitToGameLibrary()
-    }
-    val quitAppButton = MenuButtonSpec(
-      getString(R.string.in_game_menu_quit_app),
-      resumeAfterDismiss = false
-    ) {
-      quitApp()
-    }
-
-    val buttonList = LinearLayout(this).apply {
-      orientation = LinearLayout.VERTICAL
-      setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), 0)
-      addButtonRow(this, resumeButton, touchControlsButton)
-      addButtonRow(this, remapButton, editTouchLayoutButton)
-      addButtonRow(this, saveStateButton, loadStateButton)
-      addButtonRow(this, rebootButton, exitToLibraryButton, quitAppButton)
+    val buttonList = InGameMenuGrid.build(this, entries.map { it.item }) { picked ->
+      resumeEmulationOnMenuDismiss = entries.first { it.item === picked }.resumeAfterDismiss
+      dialog.dismiss()
+      picked.action()
     }
 
     val scrollContainer = NestedScrollView(this).apply {

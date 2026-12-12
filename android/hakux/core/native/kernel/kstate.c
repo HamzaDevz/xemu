@@ -12,6 +12,7 @@
  */
 #include "native/kernel/kernel.h"
 #include "native/core/irq.h"
+#include "native/dev/dev.h"
 
 #include <stdlib.h>
 
@@ -22,6 +23,7 @@ typedef struct NcKState {
     uint32_t av_saved;
     uint8_t isr_line;
     uint32_t irq_enabled, irq_lines;
+    bool av_widescreen;
 } NcKState;
 
 typedef struct NcThreadRefs {
@@ -67,6 +69,7 @@ bool nc_kern_state_save(NcBuf *b)
     s.guest_cycles = nc_cpu_guest_cycles(k->cpu) - (nc_cpu_host_cycles() - nc_kernel_pause_cycles());
     s.x87_single = nc_cpu_x87_single(k->cpu);
     s.av_saved = nc_kernel_av_saved();
+    s.av_widescreen = nc_dev_av_widescreen();
     s.isr_line = nc_intr_isr_line();
     nc_irq_state(&s.irq_enabled, &s.irq_lines);
     nc_rec_put(b, &nc_rec_NcKState, &s);
@@ -78,6 +81,9 @@ bool nc_kern_state_load(NcRd *r, unsigned v)
     NcKernel *k = nc_state_kernel();
     const uint32_t base = k->xbe_base, size = k->xbe_size, kprocess = k->kprocess;
     nc_rec_get(r, &nc_rec_NcKernel, k, v);
+    if (v < 2) {
+        memset(k->handles_more, 0, sizeof(k->handles_more));    /* its table ended at NC_HANDLES_V1 */
+    }
     if (k->xbe_base != base || k->xbe_size != size || k->kprocess != kprocess) {
         nc_log("hakuX-native-state", "the state's image is at %08x+%x (process %08x), this boot's at %08x+%x (%08x)",
                k->xbe_base, k->xbe_size, k->kprocess, base, size, kprocess);
@@ -92,15 +98,36 @@ bool nc_kern_state_load(NcRd *r, unsigned v)
     k->nstack_free = 0;                 /* the boot's slots given back, not the state's */
     nc_ke_state_set(s.boot_ns, s.time_offset, s.guest_ns);
     nc_cpu_guest_cycles_set(k->cpu, s.guest_cycles);
+    nc_kernel_speed_restart();
     if (s.x87_single) {
         nc_cpu_x87_single_restore(k->cpu);
     }
     nc_kernel_av_saved_set(s.av_saved);
+    nc_dev_av_set_widescreen(s.av_widescreen);
     nc_intr_isr_line_set(s.isr_line);
     nc_irq_state_set(s.irq_enabled, s.irq_lines);
     nc_log("hakuX-native-state", "kernel: guest time %.3f s, %llu kernel calls", s.guest_ns / 1e9,
            (unsigned long long)k->calls);
     return true;
+}
+
+static bool kprocess_of(NcRd *r, unsigned v, void *ctx)
+{
+    NcKernel *k = calloc(1, sizeof(*k));
+    if (!k) {
+        return false;
+    }
+    nc_rec_get(r, &nc_rec_NcKernel, k, v);
+    *(uint32_t *)ctx = r->fail ? 0 : k->kprocess;
+    free(k);
+    return true;
+}
+
+uint32_t nc_kern_state_kprocess(const char *path)
+{
+    uint32_t kprocess = 0;
+    nc_state_read_section(path, NC_TAG('K', 'E', 'R', 'N'), kprocess_of, &kprocess);
+    return kprocess;
 }
 
 /* ------------------------------------------------------------------ THRD */
@@ -195,6 +222,7 @@ bool nc_thrd_state_load(NcRd *r, unsigned v)
 const NcCpuContext *nc_kstate_start_context(NcKernel *k)
 {
     nc_dpc_sync(k);                     /* a state from before the flag had none */
+    nc_ps_old_stacks(k);                /* every section loaded: the memory map is the state's */
     NcThread *t = k->current;
     if (g_point == NC_STATE_AT_IDLE || !t || t->state != NC_T_RUNNING) {
         /* Every thread was switched out: the guest CPU starts in the

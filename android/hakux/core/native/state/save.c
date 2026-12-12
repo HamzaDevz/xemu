@@ -78,6 +78,9 @@ static const NcStateSection k_sections[] = {
     {NC_TAG('A', 'P', 'U', ' '), "APU", NC_STATE_V_APU, NC_STATE_MIN_APU, nc_apu_state_save, nc_apu_state_load},
     {NC_TAG('A', 'C', 'I', ' '), "ACI", NC_STATE_V_ACI, NC_STATE_MIN_ACI, nc_aci_state_save, nc_aci_state_load},
     {NC_TAG('U', 'S', 'B', ' '), "USB", NC_STATE_V_USB, NC_STATE_MIN_USB, nc_usb_state_save, nc_usb_state_load},
+    /* a Chihiro's boards, behind their USB side (a state from before: no Chihiro) */
+    {NC_TAG('C', 'H', 'I', 'H'), "CHIH", NC_STATE_V_CHIH, NC_STATE_MIN_CHIH, nc_chih_state_save, nc_chih_state_load,
+     true},
     /* the patches the RAM has: what a load with other mods takes back
      * (nc_mods_after_load) */
     {NC_TAG('M', 'O', 'D', 'S'), "MODS", NC_STATE_V_MODS, NC_STATE_MIN_MODS, nc_mods_state_save, nc_mods_state_load,
@@ -116,10 +119,10 @@ static void identity(NcStateInfo *in)
     memset(in->xbe_sha1, 0, sizeof(in->xbe_sha1));
     memcpy(in->xbe_sha1, &crc, 4);
     memcpy(in->xbe_sha1 + 4, &xf.size, 4);
-    struct stat st;
-    in->disc_size = fstat(c->disc.fd, &st) == 0 ? (uint64_t)st.st_size : 0;
+    /* the image's, so a CHD and the ISO it was made from share savestates */
+    in->disc_size = nc_disc_image_size(&c->disc);
     uint8_t sec[2048];
-    in->disc_hash = pread(c->disc.fd, sec, sizeof(sec), (off_t)(c->disc.part_off + 32 * 2048)) == (ssize_t)sizeof(sec)
+    in->disc_hash = nc_disc_image_read(&c->disc, c->disc.part_off + 32 * 2048, sec, sizeof(sec))
                         ? (uint32_t)crc32(0, sec, sizeof(sec))
                         : 0;
     in->ram_size = c->vm.ram_size;

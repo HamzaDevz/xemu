@@ -12,6 +12,8 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.izzy2lost.x1box.XboxInsigniaHelper
+import com.izzy2lost.x1box.ControllerHotkeys
 import com.izzy2lost.x1box.ControllerRemap
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -37,14 +39,21 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.RelativeLayout
 import android.widget.TextView
+import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
 import com.izzy2lost.x1box.ControllerSettings
+import com.izzy2lost.x1box.DebugLog
 import com.izzy2lost.x1box.GameLibraryActivity
 import com.izzy2lost.x1box.GpuDriverHelper
+import com.izzy2lost.x1box.HakuxLaunch
+import com.izzy2lost.x1box.InGameMenuGrid
 import com.izzy2lost.x1box.OnScreenController
 import com.izzy2lost.x1box.OrientationLocker
 import com.izzy2lost.x1box.PerGameSettingsManager
+import com.izzy2lost.x1box.XboxEepromEditor
 import com.izzy2lost.x1box.R
+import com.izzy2lost.x1box.SystemLink
+import com.izzy2lost.x1box.XbeMetadataReader
 import java.io.File
 import java.util.TimeZone
 import org.libsdl.app.SDLActivity
@@ -57,12 +66,24 @@ import org.libsdl.app.SDLActivity
  */
 class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
   private val handler = Handler(Looper.getMainLooper())
+  /** The overlays' redraws and the game's GPU work (the controls and the FPS line; Turnip only). */
+  private val overlayPacer = OverlayPacer({ nativeGpuBusyMs() }, { nativeGpuGap() })
+  /** The FPS line's update waiting on overlayPacer since (uptime ms), 0: none. */
+  private var fpsWantedSince = 0L
   private val prefs by lazy { getSharedPreferences("x1box_prefs", Context.MODE_PRIVATE) }
 
   private var discUri: Uri? = null
   private var discArg = ""
   private var onScreenController: OnScreenController? = null
   private var controlsShown: Boolean? = null
+  private var fastForward = false
+  /** The game's cheats (by its disc release); null: the disc's XBE couldn't be read. */
+  private var cheatStore: HakuxCheatStore? = null
+  /** The disc release's key (4D530004.9) and the mods hakuX has for it. */
+  private var gameKey: String? = null
+  private var gameMods: List<HakuxMod> = emptyList()
+  /** The core's number for each cheat it has, by name: the run's manifest's, and those added since. */
+  private val cheatIndex = mutableMapOf<String, Int>()
   private var fpsView: TextView? = null
   private var shaderLine: TextView? = null
 
@@ -72,31 +93,156 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
   private fun setting(key: String): String? =
     PerGameSettingsManager.getRuntimeOverride(this, key) ?: prefs.all[key]?.toString()
 
+  /**
+   * The cache drives (Partition3-5, a title's Z:) emptied once: before the core's
+   * overlapped writes to them pended, Kung Fu Chaos copied its files there shifted over
+   * their 2 KiB headers, and it read those copies back at every later boot (a crash at
+   * boot or in a fight). Titles copy again into an empty cache drive.
+   */
+  private fun clearOldCacheDrives(hdd: File) {
+    val marker = File(hdd, ".cache-drives-v2")
+    if (marker.exists() || !hdd.isDirectory) return
+    for (n in 3..5) {
+      File(hdd, "Partition$n").listFiles()?.forEach { it.deleteRecursively() }
+    }
+    runCatching { marker.createNewFile() }
+  }
+
   override fun getArguments(): Array<String> {
-    val args = mutableListOf(discArg, File(filesDir, "hakux/hdd").absolutePath)
+    val hdd = File(filesDir, "hakux/hdd")
+    clearOldCacheDrives(hdd)
+    val args = mutableListOf(discArg, hdd.absolutePath)
     val state = intent.getStringExtra(EXTRA_LOADSTATE)
     if (state != null) {
       args += "loadstate=$state"        /* boot into a savestate (HakuxSaveStates) */
     } else if (intent.getBooleanExtra(EXTRA_RELAUNCH, false)) {
       args += "relaunch"
+    } else {
+      intent.getStringExtra(EXTRA_BOOT_XBE)?.let { args += "boot=$it" }
     }
+    /* A Chihiro game: the baseboard's EEPROM folder, and its backup's file. */
+    intent.getStringExtra(EXTRA_CHIHIRO_ROMS)?.let { args += "chihiro=$it" }
+    intent.getStringExtra(EXTRA_CHIHIRO_SAVE)?.let { args += "chihirosave=$it" }
     runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()?.let {
       args += "version=$it"
     }
-    /* The app's own display settings: the resolution scale (1-3x) and the
-     * picture's shape (0 stretch, 1 4:3, 2 16:9). */
-    val scale = setting("setting_surface_scale")?.toIntOrNull()?.coerceIn(1, 4) ?: 1
+    /* The app's own display settings: the resolution scale (1-6x) and the
+     * picture's shape (0 stretch, 1 4:3, 2 16:9, 3 auto). */
+    val scale = setting("setting_surface_scale")?.toIntOrNull()?.coerceIn(1, 6) ?: 1
     args += "scale=$scale"
-    args += "aspect=" + when (setting("setting_display_mode")?.toIntOrNull() ?: 0) {
+    args += "aspect=" + when (setting("setting_display_mode")?.toIntOrNull() ?: 3) {
       1 -> "4:3"
       2 -> "16:9"
+      3 -> "auto"
       else -> "stretch"
     }
     args += "tz=${TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000}"
-    /* Player 1: every physical controller (HakuxPadRouter) plus the on-screen controls. */
-    args += "pads=1"
+    /* Settings > EEPROM: the language and the video flags (480p, 720p,
+     * 1080i, widescreen / letterbox, PAL 60), into this run's EEPROM. */
+    if (prefs.contains(XboxEepromEditor.PREF_LANGUAGE)) {
+      args += "lang=${prefs.getInt(XboxEepromEditor.PREF_LANGUAGE, 1)}"
+    }
+    if (prefs.contains(XboxEepromEditor.PREF_VIDEO_FLAGS)) {
+      args += "video=" + Integer.toHexString(prefs.getInt(XboxEepromEditor.PREF_VIDEO_FLAGS, 0))
+    }
+    /* Player 1 (the on-screen controls, and the first pad used); each other pad plugs
+     * in as its player when it is first used (HakuxPadRouter). */
+    args += "pads=" + Integer.toHexString(router?.pluggedMask() ?: 1)
     vkDriverArg()?.let { args += it }
+    keysArg(hdd)?.let { args += it }
+    modsArg()?.let { args += it }
+    (lanArg() ?: natArg())?.let { args += it }
     return args.toTypedArray()
+  }
+
+  /** The relay's host address (join), for its messages. */
+  @Volatile private var lanHost = ""
+  private var lanMulticastLock: android.net.wifi.WifiManager.MulticastLock? = null
+
+  /**
+   * System Link (Settings > Online, as xemu's): the app's relay started in this process,
+   * "lan=<bind>,<remote>" its loopback pair for the core's Ethernet controller. Null: off,
+   * or it couldn't start (its event says why).
+   */
+  private fun lanArg(): String? {
+    val mode = prefs.getString(SystemLink.PREF_MODE, SystemLink.MODE_OFF)
+    if (mode != SystemLink.MODE_HOST && mode != SystemLink.MODE_JOIN && mode != SystemLink.MODE_AUTO &&
+      mode != SystemLink.MODE_KAI) return null
+    lanHost = prefs.getString(if (mode == SystemLink.MODE_KAI) SystemLink.PREF_KAI_HOST else SystemLink.PREF_HOST, "")
+      .orEmpty()
+    if (mode == SystemLink.MODE_HOST || mode == SystemLink.MODE_AUTO) {
+      // Wi-Fi drivers may filter broadcasts to save power, and the Find probes are broadcasts (Auto may host)
+      val wifi = applicationContext.getSystemService(WIFI_SERVICE) as? android.net.wifi.WifiManager
+      lanMulticastLock = wifi?.createMulticastLock("x1box-system-link")?.apply {
+        setReferenceCounted(false)
+        runCatching { acquire() }
+      }
+    }
+    handler.post(lanEvents)
+    val pair = nativeStartLan(mode, lanHost, Build.MODEL ?: "Android", gameName()) ?: return null
+    Log.i(TAG, "System Link: $mode, relay $pair")
+    return "lan=$pair"
+  }
+
+  /**
+   * The internet (Settings > Online's network on, System Link off: xemu's "user" network):
+   * slirp in this process behind the core's Ethernet controller, its DNS Insignia's and
+   * Xbox Live's names answered from Insignia's zones (InsigniaZones).
+   */
+  private fun natArg(): String? {
+    if (!prefs.getBoolean("setting_network_enable", false)) return null
+    val pair = runCatching {
+      System.loadLibrary("x1net")
+      nativeStartNat(XboxInsigniaHelper.PRIMARY_DNS, InsigniaZones.lines(this))
+    }.onFailure { Log.w(TAG, "network: ${it.message}") }.getOrNull() ?: return null
+    Log.i(TAG, "network: the internet through $pair")
+    return "lan=$pair"
+  }
+
+  /** The relay's news (a console joined, the host lost...), as toasts. */
+  private val lanEvents = object : Runnable {
+    override fun run() {
+      while (true) {
+        val packed = nativePollLanEvent()
+        if (packed == 0L) break
+        SystemLink.eventMessage(this@HakuxCoreActivity, (packed ushr 32).toInt(), packed.toInt(), lanHost)
+          ?.let { Toast.makeText(this@HakuxCoreActivity, it, Toast.LENGTH_LONG).show() }
+      }
+      handler.postDelayed(this, LAN_EVENT_POLL_MS)
+    }
+  }
+
+  /** The disc's default.xbe (title, release, save keys), read once. */
+  private val discMeta by lazy {
+    discUri?.let { runCatching { XbeMetadataReader.read(this, it, icon = false) }.getOrNull() }
+  }
+
+  /**
+   * "keys=" with xemu's console's keys (HakuxConsoleKeys), so the core signs saves as xemu does;
+   * this game's saves made under the core's old keys are re-signed to them first.
+   */
+  private fun keysArg(hdd: File): String? {
+    val keys = HakuxConsoleKeys.load(this)
+    Log.i(TAG, "console keys: certificate ${if (keys.cert != null) "from the BIOS" else "none"}, " +
+      "HD ${if (keys.hd != null) "xemu's" else "the core's own"}")
+    if (intent.getStringExtra(EXTRA_BOOT_XBE) == null) {
+      HakuxSaveResigner.beforeRun(hdd, keys, discMeta?.saveKeys.orEmpty())
+    }
+    return keys.arg()
+  }
+
+  /** "mods=<manifest>" with the game's mods that are on and its cheats (HakuxModRun), when it has any. */
+  private fun modsArg(): String? {
+    val key = discMeta?.gameKey ?: return null
+    gameKey = key
+    cheatStore = HakuxCheatStore(this, key)
+    gameMods = runCatching { HakuxModCatalog.load(this, key) }.getOrDefault(emptyList())
+    val manifest = File(filesDir, "hakux/run-mods.txt")
+    val cheats = runCatching { HakuxModRun.write(this, key, manifest) }
+      .onFailure { Log.e(TAG, "mods: ${it.message}") }
+      .getOrNull() ?: return null
+    cheats.forEachIndexed { i, c -> cheatIndex[c.name] = i }
+    return "mods=${manifest.absolutePath}"
   }
 
   /**
@@ -123,6 +269,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
   override fun onCreate(savedInstanceState: Bundle?) {
     discArg = openDisc()
     super.onCreate(savedInstanceState)
+    DebugLog.initialize(this)
     OrientationLocker(this, landscapeOnly = true).enable()
     setupOnScreenController()
     setupOverlayText()
@@ -135,7 +282,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
   private fun gameName(): String =
     discUri?.let { u -> runCatching { androidx.documentfile.provider.DocumentFile.fromSingleUri(this, u)?.name }.getOrNull() ?: u.lastPathSegment }
       ?.substringAfterLast('/')
-      ?.replace(Regex("(\\.xiso)?\\.iso$", RegexOption.IGNORE_CASE), "") ?: "Game"
+      ?.replace(Regex("(\\.xiso)?\\.(iso|chd)$", RegexOption.IGNORE_CASE), "") ?: "Game"
 
   /** The disc, opened in this process: the core reads it by descriptor. */
   private fun openDisc(): String {
@@ -149,7 +296,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
       "fd:${contentResolver.openFileDescriptor(u, "r")!!.detachFd()}"
     } catch (e: Exception) {
       Log.e(TAG, "can't open $u: ${e.message}")
-      "" /* the core reports NC_FATAL_BOOT and the dialog goes back */
+      "" /* the core reports NC_FATAL_DISC and the dialog goes back */
     }
   }
 
@@ -165,6 +312,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     if (nativePaused != want) {
       nativePaused = want
       nativeSetPaused(want)
+      if (want) rumble?.stop()      /* the title's last rumble would go on under the menu */
     }
   }
 
@@ -186,13 +334,14 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     fpsView?.visibility = if (prefs.getBoolean("show_fps", false)) View.VISIBLE else View.GONE
     handler.removeCallbacks(poll)
     handler.postDelayed(poll, POLL_MS)
-    handler.removeCallbacks(rumble)
-    handler.postDelayed(rumble, RUMBLE_MS)
+    handler.removeCallbacks(rumblePoll)
+    handler.postDelayed(rumblePoll, RUMBLE_MS)
   }
 
   override fun onPause() {
     handler.removeCallbacks(poll)
-    handler.removeCallbacks(rumble)
+    handler.removeCallbacks(rumblePoll)
+    rumble?.stop()
     router?.reset()
     activityPaused = true
     syncPause()
@@ -201,13 +350,14 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
 
   override fun onDestroy() {
     handler.removeCallbacksAndMessages(null)
+    rumble?.stop()
     (getSystemService(Context.INPUT_SERVICE) as InputManager).unregisterInputDeviceListener(this)
     super.onDestroy()
   }
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {
     super.onWindowFocusChanged(hasFocus)
-    if (hasFocus) hideSystemBars()
+    if (hasFocus) hideSystemBars() else hotkeys.reset()
   }
 
   private fun hideSystemBars() {
@@ -226,9 +376,14 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
   private val poll = object : Runnable {
     override fun run() {
       if (fpsView?.visibility == View.VISIBLE) {
-        val s = nativeGetFrameStats()
-        if (s != null && s.size >= 3) {
-          fpsView?.text = "hakuX  FPS: %.0f  |  %.1fms avg  /  %.1fms last".format(s[0], s[1], s[2])
+        if (fpsWantedSince == 0L) fpsWantedSince = SystemClock.uptimeMillis()
+        /* held back while the GPU is busy (OverlayPacer): the next poll tries again */
+        if (overlayPacer.mayDraw(fpsWantedSince)) {
+          fpsWantedSince = 0L
+          val s = nativeGetFrameStats()
+          if (s != null && s.size >= 3) {
+            fpsView?.text = "hakuX  FPS: %.0f  |  %.1fms avg  /  %.1fms last".format(s[0], s[1], s[2])
+          }
         }
       }
       val why = nativeGetFatal()
@@ -256,15 +411,59 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     val (title, message) = when (kind) {
       FATAL_DRIVER -> R.string.hakux_fatal_driver_title to getString(R.string.hakux_fatal_driver, why)
       FATAL_GPU_LOST -> R.string.hakux_fatal_gpu_lost_title to getString(R.string.hakux_fatal_gpu_lost, why)
-      FATAL_BOOT -> R.string.hakux_fatal_boot_title to getString(R.string.hakux_fatal_boot, why)
+      FATAL_BOOT, FATAL_DISC -> R.string.hakux_fatal_boot_title to getString(R.string.hakux_fatal_boot, why)
       else -> R.string.hakux_fatal_incompatible_title to getString(R.string.hakux_fatal_incompatible)
+    }
+    if (kind == FATAL_DISC) {
+      // the file itself is bad: xemu would get the same one
+      MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+        .setTitle(title)
+        .setMessage(message)
+        .setCancelable(false)
+        .setPositiveButton(R.string.in_game_menu_exit_to_library) { _, _ -> exitGame() }
+        .show()
+      return
+    }
+    // xemu emulates the whole console, so it may run what this core can't. Only
+    // this run moves to xemu unless "always" is ticked, which the game's
+    // per-game settings can undo.
+    val always = com.google.android.material.checkbox.MaterialCheckBox(this).apply {
+      setText(R.string.hakux_always_xemu)
+    }
+    val pad = (24 * resources.displayMetrics.density).roundToInt()
+    val alwaysRow = android.widget.FrameLayout(this).apply {
+      setPadding(pad - pad / 4, pad / 3, pad, 0)
+      addView(always)
     }
     MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
       .setTitle(title)
-      .setMessage(message)
+      .setMessage(message + "\n\n" + getString(R.string.hakux_try_xemu_hint))
+      .apply { if (lastGamePath() != null) setView(alwaysRow) }
       .setCancelable(false)
-      .setPositiveButton(android.R.string.ok) { _, _ -> exitGame() }
+      .setPositiveButton(R.string.hakux_try_xemu) { _, _ -> retryInXemu(always.isChecked) }
+      .setNegativeButton(R.string.in_game_menu_exit_to_library) { _, _ -> exitGame() }
       .show()
+  }
+
+  /** The library's game this disc is (its per-game settings key), when the library launched it. */
+  private fun lastGamePath(): String? {
+    val prefs = getSharedPreferences("x1box_prefs", MODE_PRIVATE)
+    val disc = discUri?.toString() ?: return null
+    val launched = HakuxLaunch.discUri(prefs.getString("dvdUri", null), prefs.getString("dvdPath", null))
+    return prefs.getString(HakuxLaunch.PREF_LAST_GAME, null)?.takeIf { launched == disc }
+  }
+
+  /** Back to the library, which starts this disc in xemu (GameLibraryActivity.EXTRA_RETRY_IN_XEMU). */
+  private fun retryInXemu(always: Boolean) {
+    val disc = discUri?.toString() ?: intent.getStringExtra(EXTRA_DVD_URI)
+    startActivity(
+      Intent(applicationContext, GameLibraryActivity::class.java)
+        .putExtra(GameLibraryActivity.EXTRA_RETRY_IN_XEMU, disc)
+        .apply { if (always) putExtra(GameLibraryActivity.EXTRA_RETRY_GAME_PATH, lastGamePath()) }
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+    )
+    finish()
+    android.os.Process.killProcess(android.os.Process.myPid())
   }
 
   /** "Building shaders n / N" while the core builds the game's cached shaders before it starts. */
@@ -332,16 +531,41 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     val overlay = OnScreenController(this).apply {
       layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
       alpha = settings.controllerOpacity
+      fastForwardAvailable = true
       setLayout(settings.touchLayout)
       onLayoutEdited = { settings.touchLayout = it }
+      onFastForwardChanged = { setFastForward(it) }
     }
     overlay.setControllerListener(OverlayBridge())
     overlay.onMenuButtonTapped = { showMenu() }
+    overlay.drawGate = overlayPacer::mayDraw
     mLayout?.addView(overlay)
+    overlayPacer.attach(overlay)
     onScreenController = overlay
-    router = HakuxPadRouter(ControllerRemap.load(this)) { b, a, lx, ly, rx, ry -> nativeSetPad(0, b, a, lx, ly, rx, ry) }
+    router = HakuxPadRouter(
+      ControllerRemap.load(this),
+      send = { p, b, a, lx, ly, rx, ry -> nativeSetPad(p, b, a, lx, ly, rx, ry) },
+      plugged = { mask ->
+        Log.i(TAG, "controllers: players ${(0 until 4).filter { mask shr it and 1 != 0 }.map { it + 1 }}")
+        nativeSetPads(mask)
+      },
+    )
+    val r = router!!
+    rumble = HakuxRumble(
+      this,
+      deviceOf = r::rumbleDevice,
+      playing = r::pluggedMask,
+      rumbleOf = { p -> nativeGetRumble(p) },
+    )
     (getSystemService(Context.INPUT_SERVICE) as InputManager).registerInputDeviceListener(this, null)
     updateControllerVisibility()
+  }
+
+  /** Fast-forward on or off: the overlay's button or the menu's, kept in step. */
+  private fun setFastForward(on: Boolean) {
+    fastForward = on
+    nativeSetSpeed(if (on) FAST_FORWARD_SPEED else 1)
+    onScreenController?.fastForward = on
   }
 
   /** The controls show while no gamepad is attached, unless the menu said otherwise. */
@@ -357,36 +581,40 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
   override fun onInputDeviceChanged(deviceId: Int) = updateControllerVisibility()
   override fun onInputDeviceRemoved(deviceId: Int) {
     router?.forget(deviceId)
+    rumble?.forget(deviceId)
     updateControllerVisibility()
   }
 
-  /** The rumble the title asks for, on the controller used last. */
-  private var rumbleOn = false
-  private val rumble = object : Runnable {
+  /** The title's rumble, on each player's controller used last (or the device's own motor). */
+  private var rumble: HakuxRumble? = null
+  private val rumblePoll = object : Runnable {
     override fun run() {
-      val v = nativeGetRumble(0)
-      val amp = (maxOf(v ushr 16, v and 0xFFFF) ushr 8).coerceIn(0, 255)
-      val dev = router?.lastDeviceId?.let { InputDevice.getDevice(it) }
-      if (dev != null && Build.VERSION.SDK_INT >= 31) {
-        val vib = dev.vibratorManager.defaultVibrator
-        if (amp > 0 && vib.hasVibrator()) {
-          vib.vibrate(android.os.VibrationEffect.createOneShot(RUMBLE_MS + 20, amp.coerceAtLeast(1)))
-          rumbleOn = true
-        } else if (rumbleOn) {
-          vib.cancel()
-          rumbleOn = false
-        }
-      }
+      if (nativePaused != true) rumble?.poll()
       handler.postDelayed(this, RUMBLE_MS)
     }
   }
 
-  /** The game's savestates, kept by its disc. */
+  /**
+   * An unpacked Chihiro game's folder (HakuxLaunch.launchChihiro: the XBE it boots from the
+   * hard disk); null for a disc. Every such game starts from the same empty disc.
+   */
+  private val chihiroDir: File? by lazy {
+    val boot = intent.getStringExtra(EXTRA_BOOT_XBE)
+    val prefix = "\\Device\\Harddisk0\\Partition1\\"
+    if (intent.getStringExtra(EXTRA_CHIHIRO_ROMS) == null || boot == null || !boot.startsWith(prefix, true)) {
+      null
+    } else {
+      File(filesDir, "hakux/hdd/Partition1/" + boot.substring(prefix.length).replace('\\', '/')).parentFile
+    }
+  }
+
+  /** The game's savestates, kept by its disc (an unpacked Chihiro game's: by its folder). */
   private val saveStates by lazy {
     HakuxSaveStates(
       this,
-      gameKey = discUri?.toString() ?: intent.getStringExtra(EXTRA_DVD_URI) ?: "",
-      gameName = gameName(),
+      gameKey = chihiroDir?.let { HakuxLaunch.CHIHIRO_STATE_KEY + it.absolutePath }
+        ?: discUri?.toString() ?: intent.getStringExtra(EXTRA_DVD_URI) ?: "",
+      gameName = chihiroDir?.name?.substringBeforeLast('.') ?: gameName(),
       showDialog = ::showMenuDialog,
       captureFrame = ::captureFrame,
       restartInto = ::restartInto,
@@ -429,71 +657,57 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     router?.reset()
     val release = holdPause()
 
-    val dp = resources.displayMetrics.density
-    val spacing = (8 * dp).toInt()
     lateinit var dialog: androidx.appcompat.app.AlertDialog
-    class Spec(val label: String, val action: () -> Unit)
-
-    fun button(spec: Spec) = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
-      text = spec.label
-      gravity = Gravity.CENTER
-      textAlignment = View.TEXT_ALIGNMENT_CENTER
-      isSingleLine = false
-      maxLines = 2
-      setOnClickListener {
-        spec.action()                   /* a dialog it opens holds the pause before the menu lets go */
-        dialog.dismiss()
-      }
-    }
-
-    fun row(parent: LinearLayout, vararg specs: Spec) {
-      parent.addView(LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        isBaselineAligned = false
-        layoutParams = LinearLayout.LayoutParams(
-          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).also { it.bottomMargin = spacing }
-        specs.forEachIndexed { i, spec ->
-          addView(button(spec).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).also { lp ->
-              if (i < specs.lastIndex) lp.marginEnd = spacing
-            }
-          })
-        }
-      })
-    }
+    fun item(label: Int, icon: Int, action: () -> Unit) = InGameMenuGrid.Item(getString(label), icon, action)
 
     val shown = onScreenController?.visibility == View.VISIBLE
-    val resume = Spec(getString(R.string.in_game_menu_resume)) {}
-    val touch = Spec(getString(if (shown) R.string.in_game_menu_hide_touch_controls else R.string.in_game_menu_show_touch_controls)) {
+    val resume = item(R.string.in_game_menu_resume, R.drawable.ic_xemu_play) {}
+    // The menu's too: with the touch controls hidden (a gamepad) the button is gone.
+    val speed = item(
+      if (fastForward) R.string.in_game_menu_normal_speed else R.string.in_game_menu_fast_forward,
+      R.drawable.ic_menu_fast_forward,
+    ) { setFastForward(!fastForward) }
+    val touch = item(
+      if (shown) R.string.in_game_menu_hide_touch_controls else R.string.in_game_menu_show_touch_controls,
+      R.drawable.ic_menu_touch,
+    ) {
       controlsShown = !shown
       updateControllerVisibility()
     }
-    val remap = Spec(getString(R.string.in_game_menu_remap_controller)) {
+    val save = item(R.string.in_game_menu_save_state, R.drawable.ic_menu_save) { saveStates.showSlots(save = true) }
+    val load = item(R.string.in_game_menu_load_state, R.drawable.ic_xemu_history) { saveStates.showSlots(save = false) }
+    val cheats = item(R.string.hakux_cheats, R.drawable.ic_menu_cheats) { showCheats() }
+    val players = item(R.string.hakux_controllers, R.drawable.ic_menu_players) { showControllers() }
+    val remap = item(R.string.in_game_menu_remap_controller, R.drawable.ic_xemu_gamepad) {
       val done = holdPause()
       ControllerRemap.showEditor(
         this,
+        hotkeyActions = ControllerHotkeys.Action.entries,
         onChanged = { router?.setRemap(it) },
+        onHotkeysChanged = hotkeys::setBindings,
         onDismiss = {
           hideSystemBars()
           done()
         },
       )
     }
-    val layout = Spec(getString(R.string.in_game_menu_edit_touch_layout)) { startTouchLayoutEditor() }
-    val save = Spec(getString(R.string.in_game_menu_save_state)) { saveStates.showSlots(save = true) }
-    val load = Spec(getString(R.string.in_game_menu_load_state)) { saveStates.showSlots(save = false) }
-    val exit = Spec(getString(R.string.in_game_menu_exit_to_library)) { exitGame() }
-    val quit = Spec(getString(R.string.in_game_menu_quit_app)) { quitApp() }
+    val layout = item(R.string.in_game_menu_edit_touch_layout, R.drawable.ic_menu_edit) { startTouchLayoutEditor() }
+    val mods = item(R.string.hakux_mods, R.drawable.ic_menu_mods) { showMods() }
+    val exit = item(R.string.in_game_menu_exit_to_library, R.drawable.ic_xemu_grid_view) { exitGame() }
+    val quit = item(R.string.in_game_menu_quit_app, R.drawable.ic_menu_power) { quitApp() }
 
-    val list = LinearLayout(this).apply {
-      orientation = LinearLayout.VERTICAL
-      setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), 0)
-      row(this, resume, touch)
-      row(this, remap, layout)
+    val items = buildList {
+      add(resume); add(speed); add(touch)
       /* savestates: the core has them for push-buffer titles */
-      if (nativeStatesAvailable()) row(this, save, load)
-      row(this, exit, quit)
+      if (nativeStatesAvailable()) { add(save); add(load) }
+      if (cheatStore != null) add(cheats)
+      add(players); add(remap); add(layout)
+      add(mods)
+      add(exit); add(quit)
+    }
+    val list = InGameMenuGrid.build(this, items) { picked ->
+      picked.action()                   /* a dialog it opens holds the pause before the menu lets go */
+      dialog.dismiss()
     }
     val scroll = androidx.core.widget.NestedScrollView(this).apply {
       isFillViewport = true
@@ -511,6 +725,351 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
       .create()
     menuDialog = dialog
     dialog.show()
+  }
+
+  // ---------------------------------------------------------------- players
+
+  /** Which controller is which player; Reset Players lets every pad join again. */
+  private fun showControllers() {
+    val r = router ?: return
+    val done = holdPause()
+    val lines = r.assignments().mapIndexed { i, devs ->
+      val who = when {
+        devs.isNotEmpty() -> devs.joinToString(", ") { it.name }
+        i == 0 -> getString(R.string.hakux_controllers_touch)
+        else -> getString(R.string.hakux_controllers_free)
+      }
+      getString(R.string.hakux_controllers_player, i + 1, who)
+    }
+    MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(R.string.hakux_controllers)
+      .setMessage(lines.joinToString("\n") + "\n\n" + getString(R.string.hakux_controllers_hint))
+      .setPositiveButton(R.string.hakux_cheats_close, null)
+      .setNeutralButton(R.string.hakux_controllers_reset) { _, _ ->
+        r.resetPlayers()
+        Toast.makeText(this, R.string.hakux_controllers_reset_done, Toast.LENGTH_SHORT).show()
+      }
+      .setOnDismissListener {
+        hideSystemBars()
+        done()
+      }
+      .show()
+  }
+
+  // ---------------------------------------------------------------- mods
+
+  /**
+   * hakuX's mods for this disc release (60 / 120 fps and the like), each on or off. They
+   * patch the game's code as it loads, so a change takes the game's next start: Restart
+   * starts it again now.
+   */
+  private fun showMods() {
+    val key = gameKey
+    val mods = gameMods
+    if (key == null || mods.isEmpty()) {
+      Toast.makeText(this, R.string.hakux_mods_none, Toast.LENGTH_SHORT).show()
+      return
+    }
+    val choices = HakuxModChoices(this, key)
+    val done = holdPause()
+    val before = choices.enabled()
+    var restart = false
+    val dp = resources.displayMetrics.density
+    val pad = (24 * dp).toInt()
+    val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    content.addView(TextView(this).apply {
+      setText(R.string.hakux_mods_hint)
+      setPadding(pad, (8 * dp).toInt(), pad, (8 * dp).toInt())
+    })
+    // 60 fps before 120 fps: by the number a folder starts with (the manifest keeps folder order)
+    val shown = mods.sortedWith(compareBy({ it.id.takeWhile(Char::isDigit).toIntOrNull() ?: Int.MAX_VALUE }, { it.id }))
+    val list = checkList(
+      shown.map { it.name to it.description },
+      BooleanArray(shown.size) { shown[it].id in before },
+    ) { i, on -> choices.set(shown[i].id, on) }
+    content.addView(list, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+    MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(R.string.hakux_mods)
+      .setView(content)
+      .setPositiveButton(R.string.hakux_mods_restart) { _, _ -> restart = true }
+      .setNegativeButton(R.string.hakux_cheats_close, null)
+      .setOnDismissListener {
+        val changed = choices.enabled() != before
+        when {
+          restart -> restartGame()
+          changed -> Toast.makeText(this, R.string.hakux_mods_next_start, Toast.LENGTH_LONG).show()
+        }
+        hideSystemBars()
+        done()
+      }
+      .show()
+  }
+
+  /**
+   * A list of switches for the mods and cheats dialogs: each row a name, what it does
+   * under it (whole, smaller), a checkbox; a tap (or a gamepad's A) flips it.
+   */
+  private fun checkList(
+    items: List<Pair<String, String>>,
+    checked: BooleanArray,
+    onLongPress: ((Int) -> Unit)? = null,
+    onToggle: (Int, Boolean) -> Unit,
+  ): android.widget.ListView {
+    val dp = resources.displayMetrics.density
+    val muted = androidx.core.content.ContextCompat.getColor(this, R.color.xemu_text_muted)
+    val list = android.widget.ListView(this)
+    list.adapter = object : android.widget.BaseAdapter() {
+      override fun getCount() = items.size
+      override fun getItem(position: Int) = items[position]
+      override fun getItemId(position: Int) = position.toLong()
+      override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+        val (title, detail) = items[position]
+        val text = LinearLayout(this@HakuxCoreActivity).apply {
+          orientation = LinearLayout.VERTICAL
+          addView(TextView(context).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+          })
+          if (detail.isNotEmpty()) addView(TextView(context).apply {
+            text = detail
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(muted)
+          })
+        }
+        val box = com.google.android.material.checkbox.MaterialCheckBox(this@HakuxCoreActivity).apply {
+          isChecked = checked[position]
+          isClickable = false
+          isFocusable = false
+        }
+        return LinearLayout(this@HakuxCoreActivity).apply {
+          orientation = LinearLayout.HORIZONTAL
+          gravity = Gravity.CENTER_VERTICAL
+          setPadding((24 * dp).toInt(), (10 * dp).toInt(), (16 * dp).toInt(), (10 * dp).toInt())
+          addView(text, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+          addView(box)
+        }
+      }
+    }
+    list.setOnItemClickListener { _, _, i, _ ->
+      checked[i] = !checked[i]
+      (list.adapter as android.widget.BaseAdapter).notifyDataSetChanged()
+      onToggle(i, checked[i])
+    }
+    if (onLongPress != null) {
+      list.setOnItemLongClickListener { _, _, i, _ ->
+        onLongPress(i)
+        true
+      }
+    }
+    return list
+  }
+
+  /** The game from its start in a new core process (its mods changed). */
+  private fun restartGame() {
+    Log.i(TAG, "mods: starting the game again")
+    HakuxRelaunchActivity.heldFrame(this).delete()    // no old frame meanwhile: black
+    startRelaunch(restart = true)
+  }
+
+  // ---------------------------------------------------------------- cheats
+
+  /**
+   * The game's cheats, each turned on or off at once (from the next vblank); Add,
+   * Import (a cheats.txt in hakuX's format), and a long press to delete one. Paused
+   * meanwhile.
+   */
+  private fun showCheats() {
+    val store = cheatStore ?: return
+    val done = holdPause()
+    val cheats = store.load()
+    val on = store.enabled()
+    var next: (() -> Unit)? = null
+    val dp = resources.displayMetrics.density
+    val pad = (24 * dp).toInt()
+    val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    content.addView(TextView(this).apply {
+      setText(if (cheats.isEmpty()) R.string.hakux_cheats_empty else R.string.hakux_cheats_hint)
+      setPadding(pad, (8 * dp).toInt(), pad, (8 * dp).toInt())
+    })
+    lateinit var dialog: androidx.appcompat.app.AlertDialog
+    if (cheats.isNotEmpty()) {
+      val list = checkList(
+        cheats.map { it.name to it.note },
+        BooleanArray(cheats.size) { cheats[it].name in on },
+        onLongPress = { i ->
+          next = { confirmDeleteCheat(cheats[i]) }
+          dialog.dismiss()
+        },
+      ) { i, isOn -> setCheat(cheats[i], isOn) }
+      content.addView(list, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+    }
+    dialog = MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(R.string.hakux_cheats)
+      .setView(content)
+      .setPositiveButton(R.string.hakux_cheats_add) { _, _ -> next = { showAddCheat() } }
+      .setNeutralButton(R.string.hakux_cheats_import) { _, _ -> next = { importCheats() } }
+      .setNegativeButton(R.string.hakux_cheats_close, null)
+      .setOnDismissListener {
+        // the next dialog holds the pause before this one lets go: no frame runs between
+        next?.invoke()
+        hideSystemBars()
+        done()
+      }
+      .show()
+  }
+
+  /** A cheat on or off in the core (added to it first if it hasn't it) and so kept for the game. */
+  private fun setCheat(cheat: HakuxCheat, on: Boolean) {
+    val index = cheatIndex[cheat.name] ?: addCheatToCore(cheat, on) ?: return
+    nativeSetCheat(index, on)
+    cheatStore?.setEnabled(cheat.name, on)
+  }
+
+  /** The core's number for a new cheat, or null (why logged: the store's cheats were checked). */
+  private fun addCheatToCore(cheat: HakuxCheat, on: Boolean): Int? {
+    val r = nativeAddCheat(cheat.name, cheat.code.joinToString("\n"), on, cheat.once, false)
+    if (r.startsWith("!")) {
+      Log.w(TAG, "cheat ${cheat.name}: ${r.drop(1)}")
+      return null
+    }
+    return r.toInt().also { cheatIndex[cheat.name] = it }
+  }
+
+  /** Why the core won't take these code lines, or null. */
+  private fun checkCheat(code: List<String>, once: Boolean): String? =
+    nativeAddCheat("check", code.joinToString("\n"), false, once, true).takeIf { it.startsWith("!") }?.drop(1)
+
+  private fun showAddCheat() {
+    val store = cheatStore ?: return
+    val done = holdPause()
+    val dp = resources.displayMetrics.density
+    val pad = (24 * dp).toInt()
+    val name = android.widget.EditText(this).apply {
+      setHint(R.string.hakux_cheat_name)
+      isSingleLine = true
+    }
+    val code = android.widget.EditText(this).apply {
+      setHint(R.string.hakux_cheat_code)
+      typeface = Typeface.MONOSPACE
+      minLines = 4
+      gravity = Gravity.TOP or Gravity.START
+      inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+        android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+    }
+    val once = com.google.android.material.checkbox.MaterialCheckBox(this).apply {
+      setText(R.string.hakux_cheat_once)
+    }
+    val form = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding(pad, (8 * dp).toInt(), pad, 0)
+      addView(name)
+      addView(code)
+      addView(once)
+    }
+    val scroll = androidx.core.widget.NestedScrollView(this).apply { addView(form) }
+    val dialog = MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(R.string.hakux_cheat_add_title)
+      .setView(scroll)
+      .setPositiveButton(R.string.hakux_cheats_add, null)
+      .setNegativeButton(android.R.string.cancel, null)
+      .setOnDismissListener {
+        hideSystemBars()
+        done()
+      }
+      .show()
+    // checked before it closes: a bad line keeps the dialog, with why
+    dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+      val title = name.text.toString().trim()
+      val lines = code.text.toString().lines().map { it.trim() }.filter { it.isNotEmpty() }
+      when {
+        title.isEmpty() -> name.apply { requestFocus() }.error = getString(R.string.hakux_cheat_name_missing)
+        store.load().any { it.name == title } ->
+          name.apply { requestFocus() }.error = getString(R.string.hakux_cheat_name_taken)
+        else -> {
+          val why = checkCheat(lines, once.isChecked)
+          if (why != null) {
+            code.requestFocus()          // its error only shows with the focus
+            code.error = why
+            return@setOnClickListener
+          }
+          val cheat = HakuxCheat(title, "", once.isChecked, lines)
+          store.save(store.load() + cheat)
+          setCheat(cheat, true)
+          Toast.makeText(this, getString(R.string.hakux_cheat_added, title), Toast.LENGTH_SHORT).show()
+          dialog.dismiss()
+        }
+      }
+    }
+  }
+
+  private fun confirmDeleteCheat(cheat: HakuxCheat) {
+    val store = cheatStore ?: return
+    val done = holdPause()
+    MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(R.string.hakux_cheat_delete_title)
+      .setMessage(getString(R.string.hakux_cheat_delete_message, cheat.name))
+      .setPositiveButton(R.string.hakux_cheat_delete) { _, _ ->
+        // the core keeps it until the game restarts, off
+        cheatIndex.remove(cheat.name)?.let { nativeSetCheat(it, false) }
+        store.save(store.load().filter { it.name != cheat.name })
+      }
+      .setNegativeButton(android.R.string.cancel, null)
+      .setOnDismissListener {
+        hideSystemBars()
+        done()
+      }
+      .show()
+  }
+
+  private fun importCheats() {
+    val pick = Intent(Intent.ACTION_OPEN_DOCUMENT)
+      .addCategory(Intent.CATEGORY_OPENABLE)
+      .setType("*/*")
+      .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("text/plain", "application/octet-stream"))
+    runCatching { startActivityForResult(pick, REQUEST_IMPORT_CHEATS) }
+      .onFailure { Toast.makeText(this, R.string.hakux_cheats_import_failed, Toast.LENGTH_LONG).show() }
+  }
+
+  /**
+   * A cheats.txt's cheats added, off: one with a name the game has replaces it. A cheat
+   * whose lines the core won't take is skipped, the first one's why shown.
+   */
+  private fun importCheatsFrom(uri: Uri) {
+    val store = cheatStore ?: return
+    val text = runCatching { contentResolver.openInputStream(uri)!!.use { it.readBytes().toString(Charsets.UTF_8) } }
+      .getOrNull()
+    val found = text?.let(HakuxCheatStore::parse).orEmpty()
+    if (found.isEmpty()) {
+      Toast.makeText(this, R.string.hakux_cheats_import_none, Toast.LENGTH_LONG).show()
+      return
+    }
+    var cheats = store.load()
+    val skipped = mutableListOf<String>()
+    var added = 0
+    for (c in found) {
+      val why = checkCheat(c.code, c.once)
+      if (why != null) {
+        skipped += "${c.name}: $why"
+        continue
+      }
+      cheatIndex.remove(c.name)?.let { nativeSetCheat(it, false) }
+      store.setEnabled(c.name, false)
+      cheats = cheats.filter { it.name != c.name } + c
+      added++
+    }
+    store.save(cheats)
+    val message = getString(R.string.hakux_cheats_imported, added) +
+      if (skipped.isEmpty()) "" else "\n" + getString(R.string.hakux_cheats_import_skipped, skipped.size, skipped.first())
+    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    showCheats()
+  }
+
+  @Deprecated("SDLActivity is a plain Activity: no activity result API")
+  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    super.onActivityResult(requestCode, resultCode, data)
+    if (requestCode == REQUEST_IMPORT_CHEATS && resultCode == RESULT_OK) {
+      data?.data?.let(::importCheatsFrom)
+    }
   }
 
   /** The layout editor over the game, paused meanwhile (MainActivity's). */
@@ -624,6 +1183,44 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
   private var selectDown = false
   private var comboTriggered = false
 
+  /** The controller hotkeys (ControllerHotkeys), ahead of the router. */
+  private val hotkeys by lazy { ControllerHotkeys.Matcher(ControllerHotkeys.load(this), ::runHotkey) }
+  private var exitHotkeyArmedAt = 0L
+
+  private fun runHotkey(action: ControllerHotkeys.Action) {
+    if (touchLayoutToolbar != null || menuDialogs > 0) return
+    when (action) {
+      ControllerHotkeys.Action.MENU -> showMenu()
+      ControllerHotkeys.Action.SAVE_STATE -> {
+        if (!nativeStatesAvailable()) return
+        router?.reset()                 /* the busy dialog takes the releases */
+        saveStates.quickSave(ControllerHotkeys.slot(this))
+      }
+      ControllerHotkeys.Action.LOAD_STATE -> {
+        if (!nativeStatesAvailable()) return
+        val slot = ControllerHotkeys.slot(this)
+        if (!saveStates.quickLoad(slot)) {
+          Toast.makeText(this, getString(R.string.hotkey_slot_empty, slot), Toast.LENGTH_SHORT).show()
+        }
+      }
+      ControllerHotkeys.Action.NEXT_SLOT, ControllerHotkeys.Action.PREVIOUS_SLOT -> {
+        val slot = ControllerHotkeys.stepSlot(this, if (action == ControllerHotkeys.Action.NEXT_SLOT) 1 else -1)
+        Toast.makeText(this, getString(R.string.hotkey_slot_selected, slot), Toast.LENGTH_SHORT).show()
+      }
+      ControllerHotkeys.Action.FAST_FORWARD -> setFastForward(!fastForward)
+      ControllerHotkeys.Action.EXIT_GAME -> {
+        /* twice within the window, so a stray press doesn't end the game */
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - exitHotkeyArmedAt <= HOTKEY_EXIT_CONFIRM_MS) {
+          exitGame()
+        } else {
+          exitHotkeyArmedAt = now
+          Toast.makeText(this, R.string.hotkey_exit_confirm, Toast.LENGTH_SHORT).show()
+        }
+      }
+    }
+  }
+
   private fun menuCombo(event: KeyEvent): Boolean {
     val start = event.keyCode == KeyEvent.KEYCODE_BUTTON_START
     val select = event.keyCode == KeyEvent.KEYCODE_BUTTON_SELECT || event.keyCode == KeyEvent.KEYCODE_BACK
@@ -663,6 +1260,9 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
         if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) showMenu()
         return true
       }
+      if (touchLayoutToolbar == null && hotkeys.onKey(event)) {
+        return true
+      }
       if (menuCombo(event)) {
         router?.reset()
         return true
@@ -675,6 +1275,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
   }
 
   override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+    hotkeys.onMotion(event)
     if (touchLayoutToolbar == null && router?.onMotion(event) == true) {
       return true
     }
@@ -742,13 +1343,15 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     startRelaunch(path)
   }
 
-  private fun startRelaunch(state: String? = null) {
+  private fun startRelaunch(state: String? = null, restart: Boolean = false) {
     if (relaunchStarted) return
     relaunchStarted = true
     startActivity(
       Intent(this, HakuxRelaunchActivity::class.java)
         .putExtra(EXTRA_DVD_URI, discUri?.toString() ?: intent.getStringExtra(EXTRA_DVD_URI))
         .apply { if (state != null) putExtra(EXTRA_LOADSTATE, state) }
+        .putExtra(HakuxRelaunchActivity.EXTRA_RESTART, restart)
+        .apply { HakuxRelaunchActivity.keepBoot(intent, this) }
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION),
       HakuxRelaunchActivity.noTransition(this).toBundle(),
     )
@@ -784,6 +1387,9 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     override fun onStickReleased(stick: OnScreenController.Stick) =
       bit(if (stick == OnScreenController.Stick.LEFT) PAD_LTHUMB else PAD_RTHUMB, false)
 
+    /* a Chihiro's light gun: the core ignores it for anything else */
+    override fun onPointerMoved(x: Float, y: Float, down: Boolean) = nativeSetGun(x, y, down)
+
     private fun set(button: OnScreenController.Button, down: Boolean) {
       when (button) {
         OnScreenController.Button.A -> analogBit(0, down)
@@ -802,6 +1408,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
         OnScreenController.Button.BACK -> bit(PAD_BACK, down)
         OnScreenController.Button.LEFT_STICK_BUTTON -> bit(PAD_LTHUMB, down)
         OnScreenController.Button.RIGHT_STICK_BUTTON -> bit(PAD_RTHUMB, down)
+        OnScreenController.Button.FAST_FORWARD -> {} /* the view keeps it (onFastForwardChanged) */
       }
     }
 
@@ -825,6 +1432,10 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     const val EXTRA_RELAUNCH = "relaunch"
     /** Boot into the savestate at this path (HakuxSaveStates' Load state). */
     const val EXTRA_LOADSTATE = "loadstate"
+    /** An XBE on the hard disk to boot instead of the disc's (HakuxLaunch.launchDashboard). */
+    const val EXTRA_BOOT_XBE = "bootXbe"
+    const val EXTRA_CHIHIRO_ROMS = "chihiroRoms"
+    const val EXTRA_CHIHIRO_SAVE = "chihiroSave"
 
     /* hakux/core/native/dev/usb.h NC_PAD_* */
     private const val PAD_UP = 0x01
@@ -840,6 +1451,14 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     private const val FATAL_DRIVER = 1
     private const val FATAL_GPU_LOST = 4
     private const val FATAL_BOOT = 5
+    private const val FATAL_DISC = 6
+
+    /** Fast-forward's speed: the game's time at this many times real time. */
+    private const val FAST_FORWARD_SPEED = 2
+    private const val HOTKEY_EXIT_CONFIRM_MS = 2000L
+
+    private const val REQUEST_IMPORT_CHEATS = 0x4843
+    private const val LAN_EVENT_POLL_MS = 1000L
 
     private const val POLL_MS = 500L
     private const val RUMBLE_MS = 50L
@@ -847,6 +1466,10 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
 
     /** fps, average frame time (ms), last frame time (ms), 1 if push-buffer decoding renders. */
     @JvmStatic external fun nativeGetFrameStats(): FloatArray?
+    /** How long the GPU has been on the game's work without running out of it, in ms (0: out now, or not Turnip). */
+    @JvmStatic external fun nativeGpuBusyMs(): Int
+    /** A moment of idle GPU for a window frame waiting behind the game's work (OverlayPacer). */
+    @JvmStatic external fun nativeGpuGap()
     /** Why the game can't run here (the GPU driver, or the game), or null. */
     @JvmStatic external fun nativeGetFatal(): String?
     @JvmStatic external fun nativeGetFatalKind(): Int
@@ -860,11 +1483,27 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
       buttons: Int, analog: Int, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float,
     )
     /** A player's Duke from its physical controllers (HakuxPadRouter): NC_PAD_* buttons, analog bytes, sticks. */
+    /** A touch on no control, as a Chihiro's light gun (window 0..1; down: the trigger). */
+    @JvmStatic external fun nativeSetGun(x: Float, y: Float, down: Boolean)
     @JvmStatic external fun nativeSetPad(player: Int, buttons: Int, analog: Long, lx: Int, ly: Int, rx: Int, ry: Int)
     /** The rumble the title last sent to a player: left << 16 | right. */
     @JvmStatic external fun nativeGetRumble(player: Int): Int
     /** The emulation paused (onPause, a menu) or resumed. */
     @JvmStatic external fun nativeSetPaused(paused: Boolean)
+    /** Fast-forward: the game runs speed times real time, 1 normal. */
+    @JvmStatic external fun nativeSetSpeed(speed: Int)
+    /** System Link's relay started (mode, the host to join, names for Find): "<bind>,<remote>", or null. */
+    /** libx1net (x1box_nat.c): "<the core's bind>,<its address>", or null. */
+    @JvmStatic external fun nativeStartNat(dns: String, zones: String): String?
+    @JvmStatic external fun nativeStartLan(mode: String, host: String, name: String, game: String): String?
+    /** The relay's next event, (event << 32) | arg, 0 when none. */
+    @JvmStatic external fun nativePollLanEvent(): Long
+    /** The players with a controller plugged in now (bit n: player n + 1). */
+    @JvmStatic external fun nativeSetPads(mask: Int)
+    /** A cheat of the core's (its number there) on or off, from the next vblank. */
+    @JvmStatic external fun nativeSetCheat(index: Int, on: Boolean)
+    /** A cheat added to the running game, or only checked (dry): "<its number>" or "!<why not>". */
+    @JvmStatic external fun nativeAddCheat(name: String, code: String, on: Boolean, once: Boolean, dry: Boolean): String
     /** Saves the running game to path (not on the UI thread): null, or why it couldn't. */
     @JvmStatic external fun nativeSaveState(path: String): String?
     /** Whether the savestate at path can load into this game: null, or why not. */

@@ -9,6 +9,9 @@
   <string name="setup_back">Back</string>
   <string name="setup_next">Next</string>
   <string name="setup_finish">Finish</string>
+  <string name="setup_done">Done</string>
+  <string name="setup_skip">Skip</string>
+  <string name="setup_subtitle_hakux">The hakuX core only needs your games folder. The boot ROM, BIOS and hard disk are for the xemu core: skip them if you won\'t use it.</string>
 
   <string name="setup_mcpx_title">MCPX Boot ROM</string>
   <string name="setup_mcpx_body">Choose the MCPX boot ROM file for your console. The wizard verifies the required 512-byte mcpx_1.0.bin MD5.</string>
@@ -38,7 +41,7 @@
   <string name="setup_pick_disc">Choose Games Folder</string>
   <string name="setup_disc_value">Games Folder: %1$s</string>
 
-  <string name="library_title">Game Library</string>
+  <string name="library_title">X1 BOX</string>
   <string name="library_boot_dashboard">Dashboard</string>
   <string name="library_boot_dashboard_note">Requires a hard drive image with the Microsoft dashboard installed. Barebones HDD layouts will not work.</string>
   <string name="library_snapshots">Snapshots</string>
@@ -105,7 +108,6 @@
   <string name="library_settings">Settings</string>
 
   <string name="settings_title">Settings</string>
-  <string name="settings_save">Save</string>
   <string name="settings_redo_setup_wizard">Setup Wizard</string>
 
   <string name="settings_section_display">Display</string>
@@ -116,7 +118,7 @@
   <string name="settings_filtering_linear">Linear</string>
   <string name="settings_filtering_nearest">Nearest</string>
   <string name="settings_vsync">VSync</string>
-  <string name="frontend_launch_setup_required">Finish core setup before launching from a frontend.</string>
+  <string name="xemu_files_required">This game runs in xemu, which needs the MCPX boot ROM, flash ROM and hard disk.</string>
   <string name="frontend_launch_unresolved">Could not access that game from the frontend intent. Pick the same folder in x1box first, or use a content URI.</string>
   <string name="settings_gpu_driver_title">GPU Driver</string>
   <string name="settings_gpu_driver_desc">Use a custom Vulkan driver for better performance or compatibility on Adreno devices.</string>
@@ -139,6 +141,7 @@
   <string name="settings_display_mode_stretch">Stretch</string>
   <string name="settings_display_mode_4_3">4:3</string>
   <string name="settings_display_mode_16_9">16:9</string>
+  <string name="settings_display_mode_auto">Auto</string>
   <string name="settings_app_orientation">App Orientation</string>
   <string name="settings_in_game_orientation">In-Game Orientation</string>
   <string name="settings_in_game_orientation_hint">In-game rotation only uses the two landscape directions, so you can keep the charging port on the side that works best for you.</string>
@@ -152,7 +155,7 @@
   <string name="settings_system_memory_128">128 MiB (Debug/Homebrew)</string>
   <string name="settings_system_memory_hint">Use 64 MiB for retail games. 128 MiB is mainly for debug/homebrew and may reduce compatibility.</string>
   <string name="settings_chihiro_title">Sega Chihiro (Arcade)</string>
-  <string name="settings_chihiro_desc">Emulates the Sega Chihiro arcade board. Turning this on forces 128 MiB of system memory. You also need a 512 KiB Chihiro BIOS as the flash/BIOS file and the media board ROM installed below. Pick a .bin netboot image in the game library (it is unpacked on first launch) or an already-extracted game folder here.</string>
+  <string name="settings_chihiro_desc">Sega Chihiro arcade games run on their own: a .bin netboot image in the game library is unpacked on first launch and started as a Chihiro with 128 MiB, every other game as an Xbox. The hakuX core needs nothing more; the xemu core also needs the Chihiro BIOS and the media board ROM below.</string>
   <string name="settings_chihiro_controls">Cabinet controls</string>
   <string name="settings_chihiro_controls_gun">Light gun</string>
   <string name="settings_chihiro_controls_driving">Driving</string>
@@ -169,7 +172,24 @@
   <string name="chihiro_unpacking_file">Unpacking Chihiro game…\n%1$d files (%2$s)</string>
   <string name="chihiro_unpacked">Unpacked %1$d files</string>
   <string name="chihiro_unpack_failed">Could not unpack the Chihiro image: %1$s</string>
-  <string name="settings_chihiro_enable">Enable Chihiro mode</string>
+  <string name="settings_chihiro_bios_pick">Install Chihiro BIOS</string>
+  <string name="settings_chihiro_bios_missing">Chihiro BIOS: not installed</string>
+  <string name="settings_chihiro_bios_installed">Chihiro BIOS: installed</string>
+  <string name="settings_chihiro_bios_invalid">That file does not look like a Chihiro BIOS (expected a 512 KiB or 1 MiB dump, such as chihiro_xbox_bios.bin).</string>
+  <string name="chihiro_missing_title">Chihiro files needed</string>
+  <string name="chihiro_missing_message">Chihiro games in the xemu core need files of their own:\n\n%1$s\n\nAdd them now? (The hakuX core needs neither.)</string>
+  <string name="chihiro_missing_bios">• the Chihiro BIOS (a 512 KiB dump, such as chihiro_xbox_bios.bin)</string>
+  <string name="chihiro_missing_mbrom">• the media board ROM (fpr21042_m29w160et.bin)</string>
+  <string name="chihiro_missing_add">Add</string>
+  <string name="chihiro_pick_bios">Pick the Chihiro BIOS</string>
+  <string name="chihiro_pick_mbrom">Pick the media board ROM</string>
+  <string name="settings_section_files">Files</string>
+  <string name="library_refresh">Refresh the game library</string>
+  <string name="settings_file_games_folder">Games folder</string>
+  <string name="settings_file_mcpx">MCPX boot ROM</string>
+  <string name="settings_file_bios">Xbox BIOS</string>
+  <string name="settings_file_hdd">Hard disk image</string>
+  <string name="settings_file_change">Change</string>
   <string name="settings_chihiro_mbrom_pick">Install media board ROM</string>
   <string name="settings_chihiro_mbrom_missing">Media board ROM: not installed</string>
   <string name="settings_chihiro_mbrom_installed">Media board ROM: installed (%1$s)</string>
@@ -179,6 +199,15 @@
   <string name="settings_resolution_scale_1x">1x (Native 480p)</string>
   <string name="settings_resolution_scale_2x">2x (960p)</string>
   <string name="settings_resolution_scale_3x">3x (1440p)</string>
+  <string name="settings_resolution_scale_4x">4x (1920p)</string>
+  <string name="settings_resolution_scale_5x">5x (2400p)</string>
+  <string name="settings_resolution_scale_6x">6x (2880p)</string>
+  <string name="settings_resolution_scale_1x_short">1x</string>
+  <string name="settings_resolution_scale_2x_short">2x</string>
+  <string name="settings_resolution_scale_3x_short">3x</string>
+  <string name="settings_resolution_scale_4x_short">4x</string>
+  <string name="settings_resolution_scale_5x_short">5x</string>
+  <string name="settings_resolution_scale_6x_short">6x</string>
 
   <string name="settings_section_performance">Performance</string>
   <string name="settings_tcg_thread">CPU Threading Mode</string>
@@ -205,9 +234,19 @@
   <string name="settings_insignia_guide_action">Insignia Guide</string>
   <string name="settings_lan_title">System Link (LAN)</string>
   <string name="settings_lan_off">Off</string>
+  <string name="settings_lan_auto">Auto</string>
+  <string name="settings_lan_status_auto">Every player picks Auto: when a game starts, it joins a System Link game on this Wi-Fi or hotspot, or hosts one if there is none yet. No addresses to type.\nThis console\'s MAC: %1$s</string>
   <string name="settings_lan_host">Host</string>
   <string name="settings_lan_join">Join</string>
   <string name="settings_lan_host_address">Host address</string>
+  <string name="settings_lan_kai">Kai</string>
+  <string name="library_hakux_dashboard_missing">The hakuX core has no Xbox dashboard yet. Import yours in Settings, under Insignia: Import Dashboard.</string>
+  <string name="settings_kai_engine_address">XLink Kai Engine address</string>
+  <string name="settings_lan_status_kai">Play System Link games online with XLink Kai. Run the XLink Kai Engine on a PC or Raspberry Pi on this Wi-Fi, sign in to it with your XTag, and type its address here. Pick a game\'s arena in the engine\'s web page, then choose System Link in the game.\nThis console\'s MAC: %1$s</string>
+  <string name="settings_kai_needs_address">Enter the address of the computer running the XLink Kai Engine</string>
+  <string name="lan_event_kai_connected">Connected to XLink Kai</string>
+  <string name="lan_event_kai_disconnected">XLink Kai disconnected this console</string>
+  <string name="lan_event_kai_no_engine">No answer from the XLink Kai Engine. Check that it is running and its address in Settings.</string>
   <string name="settings_lan_find_hosts">Find</string>
   <string name="settings_lan_status_off">Play System Link games with other devices on the same Wi-Fi or hotspot. One device hosts and everyone else joins. While this is on it replaces Insignia networking.</string>
   <string name="settings_lan_status_host">Other players join this device at %1$s.\nThis console\'s MAC: %2$s</string>
@@ -294,11 +333,11 @@
   <string name="settings_eeprom_refresh_rate_60">60 Hz</string>
   <string name="settings_eeprom_refresh_rate_50">50 Hz</string>
   <string name="settings_eeprom_status_ready">EEPROM file: %1$s</string>
-  <string name="settings_eeprom_status_missing">EEPROM not found at %1$s. Launch a game once to create it.</string>
+  <string name="settings_eeprom_status_missing">These settings are used by hakuX. xemu\'s EEPROM (%1$s) is made the first time a game runs in xemu; open Settings again after that to write them into it.</string>
   <string name="settings_eeprom_status_invalid">EEPROM is invalid at %1$s.</string>
   <string name="settings_eeprom_status_error">Failed to read EEPROM at %1$s.</string>
   <string name="settings_eeprom_status_unknown">EEPROM file: %1$s (contains unknown values; saving will normalize them)</string>
-  <string name="settings_eeprom_hint">Updates language and Xbox video settings in eeprom.bin. HD modes depend on the game, cable, and video standard. Restart emulation after saving.</string>
+  <string name="settings_eeprom_hint">The console\'s language and video settings, for both cores: written to xemu\'s eeprom.bin, and given to hakuX at every launch (in hakuX the video standard follows each game\'s region). HD modes (480p, 720p, 1080i) are offered only by games that support them.</string>
 
   <string name="settings_saved">Settings saved</string>
   <string name="settings_saved_with_eeprom">Settings and EEPROM saved</string>
@@ -336,6 +375,14 @@
   <string name="settings_hdd_init_success">HDD layout initialized</string>
   <string name="settings_hdd_init_failed">Failed to initialize HDD: %1$s</string>
   <string name="settings_dashboard_import_action">Import Dashboard</string>
+  <string name="settings_dashboard_import_message_hakux">Copy the dashboard into the hakuX core\'s hard disk?\n\n%1$s\n\nFiles with the same names are replaced.</string>
+  <string name="settings_dashboard_import_success_hakux">Dashboard imported. Tap Dashboard in the game library to open it, or a game\'s Xbox Live sign-up will.</string>
+  <string name="settings_insignia_prepare_hakux">Insignia networking is ready for the hakuX core: the network is on and System Link is off. Insignia\'s addresses are answered by the app, so your router\'s DNS doesn\'t matter.</string>
+  <string name="settings_insignia_status_hakux">hakuX core: 1. Prepare networking. 2. Register with the Setup Assistant. 3. Import your Xbox dashboard (5960) and open it from the library to sign in or recover your account.</string>
+  <string name="settings_insignia_status_hakux_network_ready">Network: on, System Link off</string>
+  <string name="settings_insignia_status_hakux_network_off">Network: not ready. Tap Prepare Insignia Networking.</string>
+  <string name="settings_insignia_status_hakux_dashboard_ready">Dashboard: imported</string>
+  <string name="settings_insignia_status_hakux_dashboard_missing">Dashboard: not imported yet</string>
   <string name="settings_dashboard_import_source_title">Choose Dashboard Source</string>
   <string name="settings_dashboard_import_source_zip">Import ZIP</string>
   <string name="settings_dashboard_import_source_folder">Import Folder</string>
@@ -393,12 +440,50 @@
   <string name="settings_clear_cache_success">Cache cleared</string>
   <string name="settings_clear_cache_partial">Some cache files could not be removed</string>
   <string name="settings_clear_cache_empty">Cache is already clear</string>
+  <string name="settings_reset_all_action">Reset All Settings</string>
+  <string name="settings_reset_all_title">Reset All Settings</string>
+  <string name="settings_reset_all_message">Put every setting on this screen back to its default? Your games folder, BIOS, HDD and EEPROM files, saves, controller mappings, GPU driver and per-game settings are kept.</string>
+  <string name="settings_reset_all_done">Settings reset to defaults</string>
 
   <string name="in_game_menu_title">Game Menu</string>
   <string name="in_game_menu_resume">Resume</string>
   <string name="in_game_menu_restart_game">Restart Game</string>
   <string name="in_game_menu_show_touch_controls">Show Touch Controls</string>
   <string name="in_game_menu_hide_touch_controls">Hide Touch Controls</string>
+  <string name="in_game_menu_fast_forward">Fast Forward</string>
+  <string name="in_game_menu_normal_speed">Normal Speed</string>
+  <string name="hakux_cheats">Cheats</string>
+  <string name="hakux_mods">Mods</string>
+  <string name="hakux_controllers">Controllers</string>
+  <string name="hakux_controllers_player">Player %1$d: %2$s</string>
+  <string name="hakux_controllers_touch">on-screen controls</string>
+  <string name="hakux_controllers_free">press a button on a controller to join</string>
+  <string name="hakux_controllers_hint">Each controller becomes the next player the first time it is used. The on-screen controls are always player 1.</string>
+  <string name="hakux_controllers_reset">Reset Players</string>
+  <string name="hakux_controllers_reset_done">Press a button on each controller, player 1 first</string>
+  <string name="hakux_mods_hint">Mods patch the game\'s code as it starts: a change takes effect when the game starts again. Turn on one frame rate mod at a time.</string>
+  <string name="hakux_mods_none">There are no mods for this game yet.</string>
+  <string name="hakux_mods_restart">Restart Game</string>
+  <string name="hakux_mods_next_start">The mods change the next time the game starts.</string>
+  <string name="hakux_cheats_empty">No cheats for this game yet. Add one, or import a cheats.txt in hakuX\'s format.</string>
+  <string name="hakux_cheats_hint">Tap a cheat to turn it on or off. Long-press to delete it.</string>
+  <string name="hakux_cheats_add">Add</string>
+  <string name="hakux_cheats_import">Import</string>
+  <string name="hakux_cheats_close">Close</string>
+  <string name="hakux_cheat_add_title">Add Cheat</string>
+  <string name="hakux_cheat_name">Name</string>
+  <string name="hakux_cheat_code">Code lines, e.g.\nw32 0x0034A5C8 99</string>
+  <string name="hakux_cheat_once">Write once when turned on</string>
+  <string name="hakux_cheat_name_missing">Give the cheat a name</string>
+  <string name="hakux_cheat_name_taken">A cheat with this name already exists</string>
+  <string name="hakux_cheat_added">%1$s added and turned on</string>
+  <string name="hakux_cheat_delete_title">Delete cheat?</string>
+  <string name="hakux_cheat_delete_message">%1$s will be removed from this game.</string>
+  <string name="hakux_cheat_delete">Delete</string>
+  <string name="hakux_cheats_imported">Imported %1$d cheats (turned off)</string>
+  <string name="hakux_cheats_import_skipped">%1$d skipped, first: %2$s</string>
+  <string name="hakux_cheats_import_none">No cheats found in that file.</string>
+  <string name="hakux_cheats_import_failed">Could not open the file picker.</string>
   <string name="in_game_menu_reboot_system">Reboot</string>
   <string name="in_game_menu_reboot_title">Reboot System</string>
   <string name="in_game_menu_reboot_message">Are you sure you want to reboot the emulated Xbox system?</string>
@@ -417,6 +502,19 @@
   <string name="remap_capture_title">Bind %1$s</string>
   <string name="remap_capture_message">Press a button or pull a trigger on your controller.</string>
   <string name="remap_changed_source">%1$s (changed)</string>
+  <string name="remap_hotkeys_header">Hotkeys</string>
+  <string name="hotkey_capture_message">Hold the buttons for this hotkey (up to three), then let go. A combination such as Select + R1 keeps each button usable in games.</string>
+  <string name="hotkey_clear">Clear</string>
+  <string name="hotkey_menu">Open Menu</string>
+  <string name="hotkey_save_state">Save State (current slot)</string>
+  <string name="hotkey_load_state">Load State (current slot)</string>
+  <string name="hotkey_next_slot">Next Save Slot</string>
+  <string name="hotkey_previous_slot">Previous Save Slot</string>
+  <string name="hotkey_fast_forward">Fast Forward</string>
+  <string name="hotkey_exit_game">Exit to Library</string>
+  <string name="hotkey_slot_selected">Save slot %1$d</string>
+  <string name="hotkey_slot_empty">Slot %1$d is empty</string>
+  <string name="hotkey_exit_confirm">Press again to exit to the library</string>
   <string name="touch_layout_smaller">Smaller</string>
   <string name="touch_layout_larger">Larger</string>
   <string name="touch_layout_hide">Hide</string>
@@ -430,6 +528,7 @@
   <string name="snapshot_save_failed">Save failed</string>
   <string name="snapshot_loaded">State loaded from Slot %1$d</string>
   <string name="snapshot_load_failed">No save found in Slot %1$d</string>
+  <string name="snapshot_failed_reason">Slot %1$d: %2$s</string>
   <string name="snapshot_select_save_slot">Select slot to save</string>
   <string name="snapshot_select_load_slot">Select slot to load</string>
   <string name="snapshot_empty_slot">Empty slot</string>
@@ -452,9 +551,7 @@
   <string name="per_game_settings_global_value">Global default: %1$s</string>
   <string name="per_game_settings_enabled">Enabled</string>
   <string name="per_game_settings_disabled">Disabled</string>
-  <string name="per_game_settings_save">Save Overrides</string>
-  <string name="per_game_settings_clear">Clear Overrides</string>
-  <string name="per_game_settings_saved">Per-game settings saved</string>
+  <string name="per_game_settings_clear">Reset all to Global</string>
   <string name="per_game_settings_cleared">Per-game settings cleared</string>
   <string name="per_game_settings_missing_game">This game could not be resolved.</string>
 
@@ -473,7 +570,6 @@
   <string name="save_manager_storage">E: %1$s free of %2$s · %3$d games</string>
   <string name="save_manager_empty">No game saves on this HDD yet.
 Play a game and save, or import a save backup ZIP.</string>
-  <string name="save_manager_no_hdd">No local HDD image is configured. Set one up in Settings first.</string>
   <string name="save_manager_read_failed">Could not read the HDD: %1$s</string>
   <string name="save_manager_title_details">%1$s · %2$s · %3$s</string>
   <plurals name="save_manager_save_count">
@@ -498,7 +594,7 @@ Play a game and save, or import a save backup ZIP.</string>
   <string name="save_manager_import_message">Saves in the ZIP are merged into the HDD. A save that already exists is replaced by the one in the ZIP.</string>
   <!-- The second core (android/hakux) -->
   <string name="settings_core">Emulation core</string>
-  <string name="settings_core_help">hakuX runs games without emulating the whole console: much faster, but only some games work, and there is no dashboard, Chihiro or System Link.</string>
+  <string name="settings_core_help">hakuX runs games without emulating the whole console: much faster, and it runs the dashboard and Chihiro games too, but not every game works yet.</string>
   <string name="settings_core_xemu">xemu (full console, best compatibility)</string>
   <string name="settings_core_hakux">hakuX (fast, fewer games)</string>
   <string name="settings_core_xemu_short">xemu</string>
@@ -508,9 +604,12 @@ Play a game and save, or import a save backup ZIP.</string>
   <string name="hakux_menu_hide_controls">Hide on-screen controls</string>
   <string name="hakux_menu_exit">Exit game</string>
   <string name="hakux_fatal_driver_title">GPU driver not supported</string>
-  <string name="hakux_fatal_driver">The hakuX core needs Vulkan features this GPU driver does not have:\n\n%1$s\n\nTry another driver, or the xemu core for this game.</string>
+  <string name="hakux_fatal_driver">The hakuX core needs Vulkan features this GPU driver does not have:\n\n%1$s\n\nAnother GPU driver may have them.</string>
   <string name="hakux_fatal_incompatible_title">Game not supported by hakuX</string>
-  <string name="hakux_fatal_incompatible">The hakuX core can\'t run this game yet. Switch it to the xemu core in its per-game settings.</string>
+  <string name="hakux_fatal_incompatible">The hakuX core can\'t run this game yet.</string>
+  <string name="hakux_try_xemu_hint">You can try this game in the xemu core, which emulates the whole console.</string>
+  <string name="hakux_try_xemu">Try in xemu</string>
+  <string name="hakux_always_xemu">Always use xemu for this game</string>
   <string name="hakux_fatal_gpu_lost_title">GPU stopped responding</string>
   <string name="hakux_fatal_gpu_lost">The GPU driver reset while running this game:\n\n%1$s</string>
   <string name="hakux_fatal_boot_title">Game could not start</string>

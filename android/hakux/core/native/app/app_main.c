@@ -27,7 +27,9 @@
 #include "native/app/app.h"
 #include "native/core/cheats.h"
 #include "native/core/core.h"
+#include "native/core/irq.h"
 #include "native/core/mods.h"
+#include "native/dev/dev.h"
 #include "native/dev/usb.h"
 #include "native/kernel/kernel.h"
 #include "native/state/save.h"
@@ -44,7 +46,10 @@
 #include <jni.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <sys/syscall.h>
@@ -69,6 +74,24 @@ static bool g_sdl_pads;
 
 /* The overlay o over the controller state s: buttons and analog buttons
  * either, each stick the one pushed furthest. */
+/* 16 bytes from exactly 32 hex digits */
+static bool hex16(const char *p, size_t len, uint8_t out[16])
+{
+    if (len != 32) {
+        return false;
+    }
+    for (int i = 0; i < 32; i++) {
+        const char c = p[i];
+        const int v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                    : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (v < 0) {
+            return false;
+        }
+        out[i / 2] = (uint8_t)(i & 1 ? out[i / 2] | v : v << 4);
+    }
+    return true;
+}
+
 static void merge_pad(NcPadState *s, const NcPadState *o)
 {
     s->buttons |= o->buttons;
@@ -122,6 +145,20 @@ EXPORT JNIEXPORT void JNICALL Java_com_izzy2lost_x1box_hakux_HakuxCoreActivity_n
     pthread_mutex_unlock(&g_overlay_lock);
 }
 
+/* A touch on no on-screen control, as a Chihiro's light gun: aimed where it
+ * is, the trigger held while it's down; off the picture is off the screen
+ * (the gun games' reload). x and y are the window's, 0..1. */
+EXPORT JNIEXPORT void JNICALL Java_com_izzy2lost_x1box_hakux_HakuxCoreActivity_nativeSetGun(
+    JNIEnv *env, jclass cls, jfloat x, jfloat y, jboolean down)
+{
+    if (!nc_chihiro_enabled()) {
+        return;
+    }
+    float fx = x, fy = y;
+    const bool on = nc_present_to_frame(&fx, &fy);
+    nc_chihiro_gun(fx, fy, on, down);
+}
+
 EXPORT JNIEXPORT void JNICALL Java_com_izzy2lost_x1box_hakux_HakuxCoreActivity_nativeSetPad(
     JNIEnv *env, jclass cls, jint player, jint buttons, jlong analog, jint lx, jint ly, jint rx, jint ry)
 {
@@ -156,6 +193,21 @@ EXPORT JNIEXPORT void JNICALL Java_com_izzy2lost_x1box_hakux_HakuxCoreActivity_n
 {
     nc_kernel_set_paused(&g_core.kernel, on != JNI_FALSE);
     nc_audio_set_paused(on != JNI_FALSE);
+}
+
+/* Which players have a controller plugged in now (bit n: player n + 1): the
+ * app's controllers coming and going (ohci.c nc_dev_ohci_set_pads). */
+EXPORT JNIEXPORT void JNICALL Java_com_izzy2lost_x1box_hakux_HakuxCoreActivity_nativeSetPads(JNIEnv *env, jclass cls,
+                                                                                       jint mask)
+{
+    nc_dev_ohci_set_pads((unsigned)mask & 0xF);
+}
+
+/* Fast-forward: the game's time at speed times real time, 1 normal (nc_speed_request). */
+EXPORT JNIEXPORT void JNICALL Java_com_izzy2lost_x1box_hakux_HakuxCoreActivity_nativeSetSpeed(JNIEnv *env,
+                                                                                        jclass cls, jint speed)
+{
+    nc_speed_request(speed < 1 ? 1u : (unsigned)speed);
 }
 
 /* Savestates (native/state): the running game saved to path, on the
@@ -224,6 +276,27 @@ EXPORT JNIEXPORT void JNICALL Java_com_izzy2lost_x1box_hakux_HakuxCoreActivity_n
                                                                                         jint index, jboolean on)
 {
     nc_cheat_set(index, on);
+}
+
+/* A cheat added while the game runs (the in-game menu's), or only checked
+ * (dry): its index (0 when dry) and null, or -1 and why. Returned as
+ * "index" or "!why". */
+EXPORT JNIEXPORT jstring JNICALL Java_com_izzy2lost_x1box_hakux_HakuxCoreActivity_nativeAddCheat(
+    JNIEnv *env, jclass cls, jstring jname, jstring jcode, jboolean on, jboolean once, jboolean dry)
+{
+    const char *name = (*env)->GetStringUTFChars(env, jname, NULL);
+    const char *code = (*env)->GetStringUTFChars(env, jcode, NULL);
+    char err[128] = "", out[160];
+    const int i = nc_cheat_compile(name, on != JNI_FALSE, once != JNI_FALSE, code, dry != JNI_FALSE, err,
+                                   sizeof(err));
+    (*env)->ReleaseStringUTFChars(env, jname, name);
+    (*env)->ReleaseStringUTFChars(env, jcode, code);
+    if (i < 0) {
+        snprintf(out, sizeof(out), "!%s", err);
+    } else {
+        snprintf(out, sizeof(out), "%d", i);
+    }
+    return (*env)->NewStringUTF(env, out);
 }
 
 /* The rumble the title last sent to that player: left << 16 | right. */
@@ -339,6 +412,79 @@ EXPORT JNIEXPORT jstring JNICALL Java_com_izzy2lost_x1box_hakux_HakuxCoreActivit
         buf[0] = 0;
     }
     return (*env)->NewStringUTF(env, buf);
+}
+
+static int g_kgsl_prio;                 /* the custom driver's kgsl draw context priority; 0: none set */
+
+#ifdef NC_ADRENOTOOLS
+/* The driver package's meta.json names its vendor: Turnip's is "Mesa". */
+static bool driver_is_mesa(const char *dir)
+{
+    char path[1200];
+    snprintf(path, sizeof(path), "%s%smeta.json", dir, dir[0] && dir[strlen(dir) - 1] == '/' ? "" : "/");
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return false;
+    }
+    char json[4096];
+    size_t n = fread(json, 1, sizeof(json) - 1, f);
+    fclose(f);
+    json[n] = 0;
+    const char *v = strstr(json, "\"vendor\"");
+    v = v ? strchr(v + 8, ':') : NULL;
+    v = v ? strchr(v, '"') : NULL;
+    return v && !strncasecmp(v + 1, "mesa\"", 5);
+}
+
+/* Turnip leaves its kgsl draw contexts at the kernel's default priority (8:
+ * the third of four ringbuffers, priority / 4), below SurfaceFlinger's GPU
+ * composition: while the screen is composited on the GPU its work preempts
+ * ours some 100 times a second, and a Turnip sysmem pass on Adreno 6xx
+ * preempted with its draws in flight hangs the GPU (hakuX: PGR2's race on an
+ * Adreno 650, 4-9 hangs in 6 minutes, VK_ERROR_DEVICE_LOST; none at 7, the
+ * compositor's ringbuffer, where the dispatcher still runs its work first).
+ * debug.hakux.kgslprio: another priority (1..15), 0 for the driver's own. */
+static int kgsl_priority(const char *dir)
+{
+    if (!driver_is_mesa(dir)) {
+        return -1;
+    }
+    char v[PROP_VALUE_MAX] = "";
+    __system_property_get("debug.hakux.kgslprio", v);
+    int prio = v[0] ? atoi(v) : 7;
+    return prio >= 1 && prio <= 15 ? prio : -1;
+}
+#endif
+
+/* The window's overlays and the game's GPU work (HakuxCoreActivity's
+ * OverlayPacer): how long the GPU has been on the game's work without
+ * running out of it, in ms (0: it's out now), and a moment of idle GPU for a
+ * frame of the window waiting on the GPU queue below the game's. Only where
+ * the game's queue is above the window's (Turnip's raised kgsl priority);
+ * elsewhere the window's frames take turns with the game's, never busy,
+ * never a gap. */
+int64_t hle_tl_busy_ns(void);
+void hle_tl_gap(void);
+
+static bool above_window(void)
+{
+    return g_kgsl_prio > 0 && g_kgsl_prio < 8;
+}
+
+EXPORT JNIEXPORT jint JNICALL Java_com_izzy2lost_x1box_hakux_HakuxCoreActivity_nativeGpuBusyMs(JNIEnv *env, jclass cls)
+{
+    if (!above_window()) {
+        return 0;
+    }
+    const int64_t ms = hle_tl_busy_ns() / 1000000;
+    return (jint)(ms > INT32_MAX ? INT32_MAX : ms);
+}
+
+EXPORT JNIEXPORT void JNICALL Java_com_izzy2lost_x1box_hakux_HakuxCoreActivity_nativeGpuGap(JNIEnv *env, jclass cls)
+{
+    if (above_window()) {
+        hle_tl_gap();
+    }
 }
 
 /* The start screen's "Building shaders n / N" line: the pipeline prebuild's
@@ -461,7 +607,7 @@ EXPORT int SDL_main(int argc, char *argv[])
     const char *disc = argv[1];
     g_disc_fd = !strncmp(disc, "fd:", 3) ? atoi(disc + 3) : open(disc, O_RDONLY | O_CLOEXEC);
     if (g_disc_fd < 0) {
-        /* the boot says so (NC_FATAL_BOOT), and the activity goes back */
+        /* the boot says so (NC_FATAL_DISC), and the activity goes back */
         nc_log("hakuX-app", "can't open the disc %s", disc);
     }
     /* debug: debug.hakux.hdd=NAME runs on the hard disk <hdd>-NAME instead,
@@ -491,15 +637,20 @@ EXPORT int SDL_main(int argc, char *argv[])
         setenv("HAKUX_NATIVE_BASE", base, 1);
     }
     {   /* debug: debug.hakux.env="NAME=value;NAME=value" sets the runner's
-         * environment switches (NC_TRACE_*, HAKUX_HLE_*) for the next game */
-        char env[PROP_VALUE_MAX] = "";
-        if (__system_property_get("debug.hakux.env", env) > 0) {
+         * environment switches (NC_TRACE_*, HAKUX_HLE_*) for the next game;
+         * debug.hakux.env2 more of them (a property holds 91 characters) */
+        static const char *const k_props[] = {"debug.hakux.env", "debug.hakux.env2"};
+        for (unsigned p = 0; p < 2; p++) {
+            char env[PROP_VALUE_MAX] = "";
+            if (__system_property_get(k_props[p], env) <= 0) {
+                continue;
+            }
             for (char *save = NULL, *t = strtok_r(env, ";", &save); t; t = strtok_r(NULL, ";", &save)) {
                 char *eq = strchr(t, '=');
                 if (eq && eq != t) {
                     *eq = 0;
                     setenv(t, eq + 1, 1);
-                    nc_log("hakuX-app", "debug.hakux.env: %s=%s", t, eq + 1);
+                    nc_log("hakuX-app", "%s: %s=%s", k_props[p], t, eq + 1);
                 }
             }
         }
@@ -512,6 +663,10 @@ EXPORT int SDL_main(int argc, char *argv[])
         uncap |= !strcmp(argv[i], "uncap");
         if (!strcmp(argv[i], "relaunch")) {
             nc_core_set_relaunch(true);
+        }
+        if (!strncmp(argv[i], "boot=", 5)) {
+            nc_core_set_boot_xbe(argv[i] + 5);         /* the dashboard, from the hard disk */
+            nc_log("hakuX-app", "boot %s", argv[i] + 5);
         }
         if (!strncmp(argv[i], "loadstate=", 10)) {
             nc_core_set_loadstate(argv[i] + 10);       /* boot into a savestate (native/state) */
@@ -530,8 +685,19 @@ EXPORT int SDL_main(int argc, char *argv[])
         if (!strncmp(argv[i], "asyncpipe=", 10)) {
             async_pipe = atoi(argv[i] + 10) != 0;
         }
+        if (!strncmp(argv[i], "lan=", 4)) {
+            nc_dev_nvnet_set_lan(argv[i] + 4);         /* System Link: the relay's loopback pair */
+        }
         if (!strncmp(argv[i], "pads=", 5)) {
             setenv("NC_PAD_MASK", argv[i] + 5, 1);     /* read by the USB at boot (ohci.c) */
+        }
+        if (!strncmp(argv[i], "chihiro=", 8)) {
+            /* a Chihiro game: the baseboard, its EEPROM dumps' folder (dev/chihiro.c) */
+            setenv("NC_CHIHIRO", "1", 1);
+            setenv("NC_CHIHIRO_ROMS", argv[i] + 8, 1);
+        }
+        if (!strncmp(argv[i], "chihirosave=", 12)) {
+            setenv("NC_CHIHIRO_SAVE", argv[i] + 12, 1); /* the baseboard's backup file */
         }
         if (!strcmp(argv[i], "padinput=sdl")) {
             g_sdl_pads = true;
@@ -564,6 +730,18 @@ EXPORT int SDL_main(int argc, char *argv[])
                       : !strcmp(p, "vga")    ? NC_AV_PACK_VGA
                                              : NC_AV_PACK_HDTV;
         }
+        /* keys=<certificate key>|<HD key>, 32 hex digits each or empty:
+         * xemu's console's (HakuxConsoleKeys), so saves are signed alike */
+        if (!strncmp(argv[i], "keys=", 5)) {
+            uint8_t cert[16], hd[16];
+            const char *p = argv[i] + 5;
+            const char *bar = strchr(p, '|');
+            bool have_cert = bar && hex16(p, (size_t)(bar - p), cert);
+            bool have_hd = bar && hex16(bar + 1, strlen(bar + 1), hd);
+            nc_kernel_set_console_keys(have_cert ? cert : NULL, have_hd ? hd : NULL);
+            nc_log("hakuX-app", "console keys: certificate %s, HD %s", have_cert ? "xemu's" : "none",
+                   have_hd ? "xemu's" : "this console's");
+        }
         if (!strncmp(argv[i], "lang=", 5)) {
             nc_kernel_set_language(atoi(argv[i] + 5));
             nc_log("hakuX-app", "console language %s", argv[i] + 5);
@@ -595,14 +773,22 @@ EXPORT int SDL_main(int argc, char *argv[])
             if (lib && hooks) {
                 *lib++ = 0;
                 *hooks++ = 0;
-                void *h = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, NULL, hooks, spec, lib, NULL,
-                                                     NULL);
+                const int prio = kgsl_priority(spec);
+                adrenotools_set_kgsl_context_priority(prio);
+                void *h = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM |
+                                                     (prio > 0 ? ADRENOTOOLS_DRIVER_KGSL_CONTEXT_PRIORITY : 0),
+                                                     NULL, hooks, spec, lib, NULL, NULL);
                 void *gipa = h ? dlsym(h, "vkGetInstanceProcAddr") : NULL;
                 if (gipa) {
                     nc_hle_set_vk_loader(nc_vk_layers(gipa));
                 }
                 nc_log("hakuX-app", "Vulkan driver %s from %s: %s", lib, spec,
                        gipa ? "loaded" : "failed, the system driver it is");
+                if (gipa && prio > 0) {
+                    g_kgsl_prio = prio;
+                    nc_log("hakuX-app", "its kgsl draw contexts at priority %d (ringbuffer %d of 0-3)", prio,
+                           prio / 4);
+                }
             }
 #else
             nc_log("hakuX-app", "Vulkan driver requested, but this build has no adrenotools");
@@ -610,9 +796,13 @@ EXPORT int SDL_main(int argc, char *argv[])
         }
     }
     /* The console's video settings: what the title may show (widescreen,
-     * 480p/720p/1080i) and the cable it finds (HD modes need component). */
+     * 480p/720p/1080i) and the cable it finds (HD modes need component).
+     * A Chihiro's is VGA: Virtual Cop 3's mode is none of component's, and
+     * its device creation failed. */
+    if (nc_chihiro_enabled()) {
+        av_pack = NC_AV_PACK_VGA;
+    }
     nc_kernel_set_video(video, av_pack);
-    nc_present_set_widescreen(video >= 0 && (video & NC_VIDEO_WIDESCREEN));
     if (video >= 0) {
         nc_log("hakuX-app", "video flags %08llx, AV pack %d", (unsigned long long)video, av_pack);
     }

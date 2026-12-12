@@ -14,6 +14,7 @@
 #include "native/kernel/kernel.h"
 #include "native/core/irq.h"
 #include "native/core/xdvdfs.h"
+#include "native/dev/usb.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -65,6 +66,9 @@
 #define DISC_TIME 0x01C0739BEB8F8000ull /* 2001-01-01 */
 
 enum FileKind { F_DISC, F_HOST, F_VOLUME, F_LINK };
+/* A Chihiro's \??\mbcom: (or \??\mbsys:), the media board DIMM's system area and mailbox
+ * (dev/mediaboard.c), as an F_VOLUME. */
+#define MBCOM_VOLUME 100
 struct DirEntry;
 
 typedef struct NcFile {
@@ -78,7 +82,7 @@ typedef struct NcFile {
     uint64_t pos;
     unsigned dir_next;   /* directory enumeration */
     char mask[128];
-    int partition;       /* F_VOLUME: -1 disc, else partition number */
+    int partition;       /* F_VOLUME: -1 disc, MBCOM_VOLUME, else partition number */
     /* Opened with an overwrite disposition: the old contents moved to a side
      * file outside the partitions, and the file itself is empty on the host
      * from the start, so the disk always holds what the guest sees. FATX
@@ -126,7 +130,8 @@ typedef struct NcFile {
 
 /* Open files at once: the handle table's size. Fatal Frame opens most of its
  * disc's 1821 files as it boots and keeps them open; at 1024 the rest failed
- * (insufficient resources), and the load waited for one forever. */
+ * (insufficient resources), and the load waited for one forever. Untouched
+ * slots cost nothing: a slot is cleared as it is taken (file_new). */
 #define MAX_FILES NC_MAX_HANDLES
 #define MAX_LINKS 64
 /* FILE_OBJECT as the Xbox lays it out: Type +0, FsContext +8, Lock (a
@@ -365,6 +370,11 @@ static int host_path(int part, const char *rel, char *out, size_t cap)
         }
     }
     return 1;
+}
+
+int nc_io_host_path(int part, const char *rel, char *out, size_t cap)
+{
+    return host_path(part, rel, out, cap);
 }
 
 /* --------------------------------------------------------- file objects */
@@ -897,6 +907,30 @@ static bool resolve_name(NcKernel *k, uint32_t root, char *name, size_t cap)
     return true;
 }
 
+/* A Chihiro game repacked as an Xbox disc may hold only one region's data:
+ * Virtua Cop 3's (MYSTRO's) has media\capdat_j.bin and no capdat_e.bin, and
+ * run as an Export cabinet it waited for the file for good on its title
+ * screen. A missing "<name>_e.<ext>" or "_u.<ext>" opens "<name>_j.<ext>". */
+static bool chihiro_region_file(const NcDisc *disc, const char *rel, NcDiscFile *out)
+{
+    const char *dot = strrchr(rel, '.');
+    if (!nc_chihiro_enabled() || !dot || dot - rel < 2 || dot[-2] != '_' ||
+        (tolower((unsigned char)dot[-1]) != 'e' && tolower((unsigned char)dot[-1]) != 'u')) {
+        return false;
+    }
+    char alt[512];
+    if (strlen(rel) >= sizeof(alt)) {
+        return false;
+    }
+    snprintf(alt, sizeof(alt), "%s", rel);
+    alt[dot - rel - 1] = 'j';
+    if (!nc_disc_find(disc, alt, out)) {
+        return false;
+    }
+    nc_log("hakuX-native-io", "open %s: not on the disc, its Japanese one (%s) instead", rel, alt);
+    return true;
+}
+
 /* Opens (and creates) a file for NtCreateFile/NtOpenFile. Returns the status;
  * *info receives the IoStatusBlock information. */
 /* An open whose FILE_DIRECTORY_FILE / FILE_NON_DIRECTORY_FILE doesn't fit
@@ -926,20 +960,44 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t attrs, uint32_t d
         return STATUS_OBJECT_PATH_NOT_FOUND;
     }
     const char *rel;
-    const int dev = device_of(path, &rel);
+    int dev = device_of(path, &rel);
     *info = 5; /* FILE_DOES_NOT_EXIST */
     NcFile *nf = NULL;
 
-    if (dev == -2) {
-        nc_log("hakuX-native-io", "open %s: unknown device", path);
-        return STATUS_OBJECT_PATH_NOT_FOUND;
+    /* \??\mbsys: (OutRun 2 SP's ranking) is the same system area by its other name */
+    if (dev == -2 && nc_chihiro_enabled() && (!strcasecmp(path, "\\??\\mbcom:") || !strcasecmp(path, "\\??\\mbsys:"))) {
+        nf = file_new();
+        if (!nf) {
+            return NC_STATUS_INSUFFICIENT_RESOURCES;
+        }
+        nf->kind = F_VOLUME;
+        nf->partition = MBCOM_VOLUME;
+        *info = 1; /* FILE_OPENED */
+        dev = -3;
     }
-    if (dev == -1) {
+    if (dev == -2) {
+        /* As NT: a name straight in an object directory that isn't there
+         * ("\??\simpletree_leavesc256.dds", a bare file name GTA III's loader
+         * tries first) is a missing name; only a missing directory along the
+         * way is a missing path. GTA takes the second for a bad disc. */
+        const char *leaf = NULL;
+        if (!strncasecmp(path, "\\??\\", 4)) {
+            leaf = path + 4;
+        } else if (!strncasecmp(path, "\\Device\\", 8)) {
+            leaf = path + 8;
+        }
+        const bool lone = leaf && *leaf && !strchr(leaf, '\\');
+        nc_log("hakuX-native-io", "open %s: unknown device%s", path, lone ? " (no such name)" : "");
+        return lone ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_OBJECT_PATH_NOT_FOUND;
+    }
+    if (dev == -3) {
+        /* \??\mbcom:, opened above */
+    } else if (dev == -1) {
         if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF) {
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
         NcDiscFile df;
-        if (!nc_disc_find(k->disc, rel, &df)) {
+        if (!nc_disc_find(k->disc, rel, &df) && !chihiro_region_file(k->disc, rel, &df)) {
             nc_log("hakuX-native-io", "open %s: not on the disc", path);
             return STATUS_OBJECT_NAME_NOT_FOUND;
         }
@@ -1148,6 +1206,23 @@ static uint64_t io_offset(NcKernel *k, const NcFile *nf, uint32_t byte_offset)
     return nf->pos;
 }
 
+/* A read or write through nf ended at end: the file's position goes there
+ * through a handle opened for synchronous I/O, as the Xbox's file systems
+ * keep it (NT's, FO_SYNCHRONOUS_IO only); an overlapped request names its
+ * offset and leaves the position to the title. Burnout 2 reads its 4.6 MiB
+ * traffic data in 128 KiB overlapped reads, moving the position itself
+ * (SetFilePointer) after each: moved here too, each read came from twice
+ * its offset, and the data's pointer walk faulted as the game started. One
+ * without an offset of its own (the position's) moves it still. */
+static void io_moved(NcKernel *k, NcFile *nf, uint32_t byte_offset, uint64_t end)
+{
+    const bool named = byte_offset && !(nc_vm_rd32(k->vm, byte_offset) == 0xFFFFFFFEu &&
+                                        nc_vm_rd32(k->vm, byte_offset + 4) == 0xFFFFFFFFu);
+    if (!nf->async || !named) {
+        nf->pos = end;
+    }
+}
+
 static int partition_root(const NcFile *nf);
 
 /* Ends a read or write: its IoStatusBlock, event and APC, and what it returns.
@@ -1161,15 +1236,17 @@ static int partition_root(const NcFile *nf);
  * reader (XDK 5455) counts the bytes only after ERROR_IO_PENDING, through
  * GetOverlappedResult, and took a disc read that succeeded at once as 0 bytes
  * read, a dirty disc. pend: a success may pend (not a read through the cache,
- * disc_cached). */
-static uint32_t io_finish(NcKernel *k, const NcFile *nf, const uint32_t *a, uint32_t st, uint32_t n, bool pend)
+ * disc_cached). always: one with neither event nor APC pends too (an unbuffered
+ * write to the hard disk, as the disc's transfers). */
+static uint32_t io_finish(NcKernel *k, const NcFile *nf, const uint32_t *a, uint32_t st, uint32_t n, bool pend,
+                          bool always)
 {
     if (nf->async && st >= 0xC0000000u) {
         return st;
     }
     io_status(k, a[4], st, n);
     complete(k, a);
-    return pend && nf->async && (a[1] || a[2] || nf->kind == F_DISC) ? STATUS_PENDING : st;
+    return pend && nf->async && (a[1] || a[2] || always || nf->kind == F_DISC) ? STATUS_PENDING : st;
 }
 
 /* A disc read of part of a sector goes through the file system's cache, which
@@ -1211,6 +1288,16 @@ static uint64_t NtReadFile(NcKernel *k, NcFrame *f, const uint32_t *a)
     if (!nf) {
         return NC_STATUS_INVALID_HANDLE;
     }
+    if (nf->kind == F_VOLUME && nf->partition == MBCOM_VOLUME) {
+        if (!nc_kernel_resident(k, a[5], a[6], true)) {
+            return 0;
+        }
+        const uint64_t off = io_offset(k, nf, a[7]);
+        nc_vm_will_write(a[5], a[6]);
+        nc_mediaboard_mbcom(k->vm, off, nc_vm_host(k->vm, a[5]), a[6], false);
+        io_moved(k, nf, a[7], off + a[6]);
+        return io_finish(k, nf, a, NC_STATUS_SUCCESS, a[6], true, false);
+    }
     const int raw = nf->kind == F_VOLUME && nf->partition == 0 ? 0
                   : nf->kind == F_HOST && nf->is_dir ? partition_root(nf) : -1;
     if (raw == 0 || raw >= 3) {
@@ -1220,12 +1307,14 @@ static uint64_t NtReadFile(NcKernel *k, NcFrame *f, const uint32_t *a)
         }
         const uint64_t off = io_offset(k, nf, a[7]);
         nc_vm_will_write(a[5], a[6]);
-        raw_io(raw, off, nc_vm_host(k->vm, a[5]), a[6], false);
-        nf->pos = off + a[6];
+        if (raw || !nc_mediaboard_raw(k->vm, off, nc_vm_host(k->vm, a[5]), a[6], false)) {
+            raw_io(raw, off, nc_vm_host(k->vm, a[5]), a[6], false);
+        }
+        io_moved(k, nf, a[7], off + a[6]);
         if (g_trace_io) {
             nc_log("hakuX-native-io", "read %s raw +%llx %u", nf->path, (unsigned long long)off, a[6]);
         }
-        return io_finish(k, nf, a, NC_STATUS_SUCCESS, a[6], true);
+        return io_finish(k, nf, a, NC_STATUS_SUCCESS, a[6], true, false);
     }
     if (nf->is_dir || nf->kind == F_VOLUME) {
         io_status(k, a[4], STATUS_INVALID_DEVICE_REQUEST, 0);
@@ -1255,7 +1344,7 @@ static uint64_t NtReadFile(NcKernel *k, NcFrame *f, const uint32_t *a)
         const bool later = async || (n >= SYNC_LATER_MIN && can_block(k));
         if ((nf->kind == F_DISC || (nf->kind == F_HOST && nf->fd >= 0)) && later &&
             disc_read_later(k, nf, a, off, n, !async)) {
-            nf->pos = off + n;
+            io_moved(k, nf, a[7], off + n);
             if (g_trace_io) {
                 nc_log("hakuX-native-io", "read %s +%llx %u into %08x %s%s%s", nf->path, (unsigned long long)off,
                        n, a[5], async ? "pending" : "waited for", a[1] ? " event" : "", a[2] ? " apc" : "");
@@ -1275,7 +1364,7 @@ static uint64_t NtReadFile(NcKernel *k, NcFrame *f, const uint32_t *a)
             n = 0;
         }
     }
-    nf->pos = off + n;
+    io_moved(k, nf, a[7], off + n);
     if (g_trace_io) {
         uint8_t b[8] = {0};
         if (n >= 8) {
@@ -1285,7 +1374,7 @@ static uint64_t NtReadFile(NcKernel *k, NcFrame *f, const uint32_t *a)
                nf->path, (unsigned long long)off, a[6], a[5], st, n, a[1] ? " event" : "", a[2] ? " apc" : "",
                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
     }
-    return io_finish(k, nf, a, st, n, async);
+    return io_finish(k, nf, a, st, n, async, false);
 }
 
 /* The partition number if nf is a hard disk partition's root, else -1. */
@@ -1353,21 +1442,27 @@ static uint64_t NtWriteFile(NcKernel *k, NcFrame *f, const uint32_t *a)
         return 0;
     }
     if (nf->kind == F_VOLUME) {
-        if (nf->partition == 0) {
+        if (nf->partition == MBCOM_VOLUME) {
             const uint64_t off = io_offset(k, nf, a[7]);
-            raw_io(0, off, nc_vm_host(k->vm, a[5]), a[6], true);
-            nf->pos = off + a[6];
+            nc_mediaboard_mbcom(k->vm, off, nc_vm_host(k->vm, a[5]), a[6], true);
+            io_moved(k, nf, a[7], off + a[6]);
+        } else if (nf->partition == 0) {
+            const uint64_t off = io_offset(k, nf, a[7]);
+            if (!nc_mediaboard_raw(k->vm, off, nc_vm_host(k->vm, a[5]), a[6], true)) {
+                raw_io(0, off, nc_vm_host(k->vm, a[5]), a[6], true);
+            }
+            io_moved(k, nf, a[7], off + a[6]);
             if (g_trace_io) {
                 nc_log("hakuX-native-io", "write %s raw +%llx %u", nf->path, (unsigned long long)off, a[6]);
             }
         }
-        return io_finish(k, nf, a, NC_STATUS_SUCCESS, a[6], true);
+        return io_finish(k, nf, a, NC_STATUS_SUCCESS, a[6], true, false);
     }
     if (nf->kind == F_HOST && nf->is_dir && partition_root(nf) >= 3) {
         /* A cache drive formatted raw (XMountUtilityDrive): the superblock
          * write empties the folder; the head of the partition is kept. */
         const uint64_t o = io_offset(k, nf, a[7]);
-        nf->pos = o + a[6];
+        io_moved(k, nf, a[7], o + a[6]);
         raw_io(partition_root(nf), o, nc_vm_host(k->vm, a[5]), a[6], true);
         /* The FATX superblock: "FATX", volume id, sectors per cluster. */
         const uint8_t *sb = nc_vm_host(k->vm, a[5]);
@@ -1378,7 +1473,7 @@ static uint64_t NtWriteFile(NcKernel *k, NcFrame *f, const uint32_t *a)
                    g_cluster_sectors[part], nf->host);
             remove_tree(nf->host, false);
         }
-        return io_finish(k, nf, a, NC_STATUS_SUCCESS, a[6], true);
+        return io_finish(k, nf, a, NC_STATUS_SUCCESS, a[6], true, false);
     }
     if (nf->kind != F_HOST || nf->is_dir || !handle_can_write(nf, "write to")) {
         io_status(k, a[4], STATUS_ACCESS_DENIED, 0);
@@ -1410,8 +1505,12 @@ static uint64_t NtWriteFile(NcKernel *k, NcFrame *f, const uint32_t *a)
         nc_log("hakuX-native-io", "write %s +%llx %u from %08x -> %08x [%02x%02x%02x%02x %02x%02x%02x%02x]", nf->path,
                (unsigned long long)off, a[6], a[5], st, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
     }
-    nf->pos = off + (n > 0 ? (uint64_t)n : 0);
-    return io_finish(k, nf, a, st, n > 0 ? (uint32_t)n : 0, nf->no_buffering);   /* cached: in the call */
+    io_moved(k, nf, a[7], off + (n > 0 ? (uint64_t)n : 0));
+    /* Unbuffered, an overlapped write pends whatever it waits on, as the hard
+     * disk's do: Kung Fu Chaos advances its OVERLAPPED's Offset only after
+     * ERROR_IO_PENDING, so done in the call, its copies to the cache drive came
+     * out shifted over their 2 KiB headers and the next boot read garbage. */
+    return io_finish(k, nf, a, st, n > 0 ? (uint32_t)n : 0, nf->no_buffering, nf->no_buffering);   /* cached: in the call */
 }
 
 /* ---------------------------------------------------------- information */
@@ -1757,7 +1856,13 @@ static uint32_t volume_info(NcKernel *k, const NcFile *nf, uint32_t cls, uint32_
         nc_wr32(o + 4, disc ? 0x01u : 0u); /* FILE_REMOVABLE_MEDIA */
         break;
     case 5: { /* FileFsAttributeInformation: Attributes, MaxComponentNameLength, NameLength, Name */
-        const char *fs = disc ? "CDFS" : "FATX";
+        /* The Xbox's: GDFX the game disc's (XDVDFS), FATX the hard disk's.
+         * XGetFilePhysicalSortKey knows the file control block by this name
+         * (FILE_OBJECT_SIZE) and fails for another: with CDFS every disc
+         * file's key was -1 (invalid parameter), and Fatal Frame II, which
+         * sorts its load queue by them to read in disc order, read in
+         * whatever order its sort left. */
+        const char *fs = disc ? "GDFX" : "FATX";
         len = 12 + 4;
         nc_wr32(o, 0);
         nc_wr32(o + 4, 42);
@@ -2204,6 +2309,16 @@ static uint64_t IoDeleteSymbolicLink(NcKernel *k, NcFrame *f, const uint32_t *a)
     return NC_STATUS_SUCCESS;
 }
 
+/* IoDismountVolumeByName(DeviceName): the dashboard's, before it formats or
+ * checks a partition. The host folders hold no mounted state: nothing to do. */
+static uint64_t IoDismountVolumeByName(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    char name[128];
+    ansi(k, a[0], name, sizeof(name));
+    nc_log("hakuX-native-io", "dismount %s", name);
+    return NC_STATUS_SUCCESS;
+}
+
 /* NtOpenSymbolicLinkObject(LinkHandle, ObjectAttributes) */
 static uint64_t NtOpenSymbolicLinkObject(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
@@ -2374,6 +2489,46 @@ static uint64_t ObReferenceObjectByName(NcKernel *k, NcFrame *f, const uint32_t 
     return NC_STATUS_SUCCESS;
 }
 
+/* ObOpenObjectByName(ObjectAttributes, ObjectType, ParseContext, Handle): a named event,
+ * semaphore, mutant or timer (OpenEvent and the like); a symbolic link by its name;
+ * anything else (a file, a directory, a device) as NtOpenFile opens it. */
+static uint64_t ObOpenObjectByName(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    char name[512];
+    ansi(k, nc_vm_rd32(k->vm, a[0] + 4), name, sizeof(name));
+    uint32_t h = 0, info = 0, st;
+    enum NcObType type;
+    const uint32_t named = nc_ob_find_named(k, name, &type);
+    if (named) {
+        if (a[1] && a[1] != k->type_va[type]) {
+            st = NC_STATUS_OBJECT_TYPE_MISMATCH;
+        } else {
+            h = nc_ob_handle(k, named, type);
+            st = h ? NC_STATUS_SUCCESS : NC_STATUS_INSUFFICIENT_RESOURCES;
+        }
+    } else if (a[1] && (a[1] == k->type_va[NC_OB_EVENT] || a[1] == k->type_va[NC_OB_SEMAPHORE] ||
+                        a[1] == k->type_va[NC_OB_MUTANT] || a[1] == k->type_va[NC_OB_TIMER])) {
+        st = NC_STATUS_OBJECT_NAME_NOT_FOUND;
+    } else if (a[1] && a[1] == k->type_va[NC_OB_SYMLINK]) {
+        const int i = link_find(name);
+        NcFile *nf = i < 0 ? NULL : file_new();
+        if (nf) {
+            nf->kind = F_LINK;
+            snprintf(nf->path, sizeof(nf->path), "%s", g_links[i].target);
+            h = file_handle(k, nf);
+        }
+        st = i < 0 ? STATUS_OBJECT_NAME_NOT_FOUND : h ? NC_STATUS_SUCCESS : NC_STATUS_INSUFFICIENT_RESOURCES;
+    } else {
+        st = do_open(k, 0x80100000 /* GENERIC_READ | SYNCHRONIZE */, a[0], FILE_OPEN,
+                     0x20 /* FILE_SYNCHRONOUS_IO_NONALERT */, &h, &info);
+    }
+    nc_log("hakuX-native-io", "open object %s (type %08x) -> %08x", name, a[1], st);
+    if (st == NC_STATUS_SUCCESS) {
+        nc_vm_wr32(k->vm, a[3], h);
+    }
+    return st;
+}
+
 void nc_io_register(NcKernel *k)
 {
     g_trace_io = getenv("NC_TRACE_IO") != NULL;
@@ -2396,9 +2551,11 @@ void nc_io_register(NcKernel *k)
     nc_kernel_impl(k, "IoSynchronousDeviceIoControlRequest", IoSynchronousDeviceIoControlRequest);
     nc_kernel_impl(k, "IoCreateSymbolicLink", IoCreateSymbolicLink);
     nc_kernel_impl(k, "IoDeleteSymbolicLink", IoDeleteSymbolicLink);
+    nc_kernel_impl(k, "IoDismountVolumeByName", IoDismountVolumeByName);
     nc_kernel_impl(k, "NtOpenSymbolicLinkObject", NtOpenSymbolicLinkObject);
     nc_kernel_impl(k, "NtQuerySymbolicLinkObject", NtQuerySymbolicLinkObject);
     nc_kernel_impl(k, "ObReferenceObjectByName", ObReferenceObjectByName);
+    nc_kernel_impl(k, "ObOpenObjectByName", ObOpenObjectByName);
     nc_kernel_impl(k, "IoCreateDevice", IoCreateDevice);
     nc_kernel_impl(k, "IoDeleteDevice", IoDeleteDevice);
 }
@@ -2490,8 +2647,8 @@ static void file_drop(NcFile *nf)
             close(nf->fd);
         }
         free(nf->listing);
+        memset(nf, 0, sizeof(*nf));     /* only those used: the rest stay untouched */
     }
-    memset(nf, 0, sizeof(*nf));
 }
 
 bool nc_file_state_load(NcRd *r, unsigned v)

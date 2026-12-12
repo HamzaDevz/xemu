@@ -162,6 +162,24 @@ static bool check_surface_overlaps_range(const SurfaceBinding *surface,
     return !(surface->vram_addr >= range_end || range_start >= surface_end);
 }
 
+unsigned int pgraph_vk_mark_surfaces_in_range_for_upload(NV2AState *d,
+                                                         hwaddr start,
+                                                         hwaddr size)
+{
+    PGRAPHVkState *r = d->pgraph.vk_renderer_state;
+    SurfaceBinding *surface;
+    unsigned int num_marked = 0;
+
+    QTAILQ_FOREACH (surface, &r->surfaces, entry) {
+        if (check_surface_overlaps_range(surface, start, size)) {
+            surface->upload_pending = true;
+            ++num_marked;
+        }
+    }
+
+    return num_marked;
+}
+
 bool pgraph_vk_download_surfaces_in_range_if_dirty(PGRAPHState *pg,
                                                    hwaddr start, hwaddr size)
 {
@@ -554,6 +572,9 @@ void pgraph_vk_complete_staged_downloads(NV2AState *d, PGRAPHVkState *r)
             memory_region_set_client_dirty(d->vram, s->vram_addr,
                                            s->pitch * s->height,
                                            DIRTY_MEMORY_NV2A_TEX);
+            memory_region_set_client_dirty(d->vram, s->vram_addr,
+                                           s->pitch * s->height,
+                                           DIRTY_MEMORY_NV2A);
             s->download_pending = false;
             s->download_row_count = 0;
             s->draw_dirty = false;
@@ -612,6 +633,9 @@ void pgraph_vk_download_surface_complete_deferred(NV2AState *d)
             memory_region_set_client_dirty(d->vram, s->vram_addr,
                                            s->pitch * s->height,
                                            DIRTY_MEMORY_NV2A_TEX);
+            memory_region_set_client_dirty(d->vram, s->vram_addr,
+                                           s->pitch * s->height,
+                                           DIRTY_MEMORY_NV2A);
             s->download_pending = false;
             s->download_row_count = 0;
             s->draw_dirty = false;
@@ -1094,6 +1118,9 @@ static void download_surface(NV2AState *d, SurfaceBinding *surface, bool force)
     memory_region_set_client_dirty(d->vram, surface->vram_addr,
                                    surface->pitch * surface->height,
                                    DIRTY_MEMORY_NV2A_TEX);
+    memory_region_set_client_dirty(d->vram, surface->vram_addr,
+                                   surface->pitch * surface->height,
+                                   DIRTY_MEMORY_NV2A);
 
     surface->download_pending = false;
     surface->download_row_count = 0;
@@ -1299,6 +1326,9 @@ void pgraph_vk_process_pending_downloads(NV2AState *d)
         memory_region_set_client_dirty(d->vram, surface->vram_addr,
                                        surface->pitch * surface->height,
                                        DIRTY_MEMORY_NV2A_TEX);
+        memory_region_set_client_dirty(d->vram, surface->vram_addr,
+                                       surface->pitch * surface->height,
+                                       DIRTY_MEMORY_NV2A);
         surface->download_pending = false;
         surface->download_row_count = 0;
         surface->draw_dirty = false;
@@ -1377,6 +1407,9 @@ void pgraph_vk_download_dirty_surfaces(NV2AState *d)
         memory_region_set_client_dirty(d->vram, surface->vram_addr,
                                        surface->pitch * surface->height,
                                        DIRTY_MEMORY_NV2A_TEX);
+        memory_region_set_client_dirty(d->vram, surface->vram_addr,
+                                       surface->pitch * surface->height,
+                                       DIRTY_MEMORY_NV2A);
         surface->download_pending = false;
         surface->download_row_count = 0;
         surface->draw_dirty = false;

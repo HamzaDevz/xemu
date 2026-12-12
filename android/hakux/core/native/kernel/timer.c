@@ -176,7 +176,7 @@ void nc_dpc_dispatch(NcKernel *k)
     ((uint8_t *)nc_vm_host(k->vm, dpc))[DPC_INSERTED] = 0;
 
     NcThread *t = k->dpc_thread;
-    const uint32_t esp = t->stack_base - 16 - 20;
+    const uint32_t esp = nc_ps_frame_top(t) - 16 - 20;
     nc_vm_wr32(k->vm, esp, k->dpc_return_va);
     nc_vm_wr32(k->vm, esp + 4, dpc);
     nc_vm_wr32(k->vm, esp + 8, nc_vm_rd32(k->vm, dpc + DPC_CONTEXT));
@@ -385,13 +385,16 @@ static uint64_t KeCancelTimer(NcKernel *k, NcFrame *f, const uint32_t *a)
 /* NtCreateTimer(TimerHandle, ObjectAttributes, TimerType) */
 static uint64_t NtCreateTimer(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    uint32_t timer = nc_ob_create(k, NC_OB_TIMER, KTIMER_SIZE);
+    uint32_t status;
+    uint32_t timer = nc_ob_create_named(k, NC_OB_TIMER, KTIMER_SIZE, a[1], &status);
     if (!timer) {
-        return NC_STATUS_INSUFFICIENT_RESOURCES;
+        return status ? status : NC_STATUS_INSUFFICIENT_RESOURCES;
     }
-    timer_init(k, timer, a[2]);
+    if (status != NC_STATUS_OBJECT_NAME_EXISTS) {
+        timer_init(k, timer, a[2]);
+    }
     nc_vm_wr32(k->vm, a[0], nc_ob_handle(k, timer, NC_OB_TIMER));
-    return NC_STATUS_SUCCESS;
+    return status;
 }
 
 static uint32_t timer_of(NcKernel *k, uint32_t handle)
