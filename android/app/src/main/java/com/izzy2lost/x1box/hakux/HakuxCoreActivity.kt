@@ -1242,7 +1242,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
         if (select) selectDown = true
         if (!comboTriggered && event.repeatCount == 0 && startDown && selectDown) {
           comboTriggered = true
-          showMenu()
+          quitApp()                     /* odin3: leaves, as xemu's (MainActivity) */
           return true
         }
       }
@@ -1258,7 +1258,8 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
   /*
    * The system's back (navigation button, back swipe, a keyboard) opens the
    * menu before SDL takes it and closes the game; a gamepad's keys go to the
-   * game through the router, its guide button and Start + Select to the menu.
+   * game through the router. odin3: its guide button and Start + Select leave
+   * the game back to the frontend that launched it (ES-DE), as in xemu.
    */
   override fun dispatchKeyEvent(event: KeyEvent): Boolean {
     val fromPad = HakuxPadRouter.isGamepad(event.device)
@@ -1268,7 +1269,8 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     }
     if (fromPad) {
       if (event.keyCode == KeyEvent.KEYCODE_BUTTON_MODE) {
-        if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) showMenu()
+        /* on release, so the release does not reach the frontend */
+        if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) quitApp()
         return true
       }
       if (touchLayoutToolbar == null && hotkeys.onKey(event)) {
