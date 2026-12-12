@@ -85,7 +85,7 @@ jobs:
           exit $status
 
       - name: Submodules
-        if: steps.up.outputs.merge != 'none'
+        if: steps.up.outputs.merge != 'none' && true
         run: git submodule update --init --recursive --jobs 8
 
       - name: Free disk space
@@ -138,6 +138,8 @@ jobs:
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
         run: |
           set -euo pipefail
+          touch "$RUNNER_TEMP/stamp"
+          rustup target add aarch64-linux-android
           cd android
           ./gradlew assembleOdin3 --console=plain
           cp app/build/outputs/apk/odin3/app-odin3.apk "$RUNNER_TEMP/odin3.apk"
