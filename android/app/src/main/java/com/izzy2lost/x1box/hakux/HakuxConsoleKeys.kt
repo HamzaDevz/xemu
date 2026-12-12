@@ -59,7 +59,7 @@ object HakuxConsoleKeys {
   }
 
   /** Where xemu keeps its EEPROM (cpp/xemu_android.cpp SyncSetupFiles: external storage first). */
-  private fun xemuEeprom(context: Context): File? =
+  fun xemuEeprom(context: Context): File? =
     listOfNotNull(context.getExternalFilesDir(null), context.filesDir)
       .map { File(File(it, "x1box"), "eeprom.bin") }
       .firstOrNull { it.isFile && it.length() >= 0x30 }

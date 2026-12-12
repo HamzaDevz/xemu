@@ -2129,7 +2129,7 @@ class SettingsActivity : AppCompatActivity() {
   private fun resetAllSettings() {
     val wasDebugLoggingEnabled = prefs.getBoolean(DebugLog.PREF_ENABLED, false)
     prefs.edit()
-      .putString(HakuxLaunch.PREF_CORE, HakuxLaunch.CORE_HAKUX)
+      .putString(HakuxLaunch.PREF_CORE, HakuxLaunch.DEFAULT_CORE)
       .putString("setting_renderer", "vulkan")
       .putString("setting_filtering", "nearest") // what migration V2 gives a fresh install
       .putInt("setting_surface_scale", 1)

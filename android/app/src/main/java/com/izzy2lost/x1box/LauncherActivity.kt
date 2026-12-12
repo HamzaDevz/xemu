@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Process
+import android.provider.OpenableColumns
 import android.widget.Toast
 import java.io.File
 
@@ -115,15 +116,19 @@ class LauncherActivity : Activity() {
       // handing off to the emulator process.
       val launchEditor = prefs.edit()
       launchEditor.putBoolean("skip_game_picker", false)
-      if (frontendLaunch.relativePath != null) {
-        launchEditor.putString(HakuxLaunch.PREF_LAST_GAME, frontendLaunch.relativePath)
+      // A disc a frontend opens by its path or its own URI (ES-DE) is no library
+      // entry: its file name is its per-game settings key, as for a game at the top
+      // of the games folder.
+      val gameKey = frontendLaunch.relativePath ?: discFileName(frontendLaunch)
+      if (gameKey != null) {
+        launchEditor.putString(HakuxLaunch.PREF_LAST_GAME, gameKey)
       } else {
         launchEditor.remove(HakuxLaunch.PREF_LAST_GAME)
       }
       PerGameSettingsManager.applyRuntimeOverridesToEditor(
         context = this,
         editor = launchEditor,
-        relativePath = frontendLaunch.relativePath,
+        relativePath = gameKey,
       )
       when {
         frontendLaunch.dvdUri != null -> {
@@ -182,6 +187,18 @@ class LauncherActivity : Activity() {
 
     startActivity(Intent(this, next))
     finish()
+  }
+
+  /** The disc's file name: its path's, else the name its provider gives its URI. */
+  private fun discFileName(target: FrontendLaunchHelper.LaunchTarget): String? {
+    target.dvdPath?.let { path -> return File(path).name.takeIf { it.isNotEmpty() } }
+    val uri = target.dvdUri ?: return null
+    val shown = runCatching {
+      contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst()) c.getString(0) else null
+      }
+    }.getOrNull()
+    return (shown ?: uri.lastPathSegment?.substringAfterLast('/'))?.takeIf { it.isNotBlank() }
   }
 
   private fun emulatorProcesses(): List<ActivityManager.RunningAppProcessInfo> {

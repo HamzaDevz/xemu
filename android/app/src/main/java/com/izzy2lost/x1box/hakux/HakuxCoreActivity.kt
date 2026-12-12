@@ -139,12 +139,23 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     args += "tz=${TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000}"
     /* Settings > EEPROM: the language and the video flags (480p, 720p,
      * 1080i, widescreen / letterbox, PAL 60), into this run's EEPROM. */
-    if (prefs.contains(XboxEepromEditor.PREF_LANGUAGE)) {
-      args += "lang=${prefs.getInt(XboxEepromEditor.PREF_LANGUAGE, 1)}"
+    /* odin3: none stored there, xemu's EEPROM's, so both cores boot the same
+     * console (its language, PAL 60 Hz: Burnout 3 ran at 50 Hz without). */
+    val xemuEeprom by lazy {
+      HakuxConsoleKeys.xemuEeprom(this)?.let { runCatching { XboxEepromEditor.load(it) }.getOrNull() }
     }
-    if (prefs.contains(XboxEepromEditor.PREF_VIDEO_FLAGS)) {
-      args += "video=" + Integer.toHexString(prefs.getInt(XboxEepromEditor.PREF_VIDEO_FLAGS, 0))
+    val lang = if (prefs.contains(XboxEepromEditor.PREF_LANGUAGE)) {
+      prefs.getInt(XboxEepromEditor.PREF_LANGUAGE, 1)
+    } else {
+      xemuEeprom?.rawLanguage?.toInt()
     }
+    lang?.let { args += "lang=$it" }
+    val video = if (prefs.contains(XboxEepromEditor.PREF_VIDEO_FLAGS)) {
+      prefs.getInt(XboxEepromEditor.PREF_VIDEO_FLAGS, 0)
+    } else {
+      xemuEeprom?.rawVideoSettings?.toInt()
+    }
+    video?.let { args += "video=" + Integer.toHexString(it) }
     /* Player 1 (the on-screen controls, and the first pad used); each other pad plugs
      * in as its player when it is first used (HakuxPadRouter). */
     args += "pads=" + Integer.toHexString(router?.pluggedMask() ?: 1)

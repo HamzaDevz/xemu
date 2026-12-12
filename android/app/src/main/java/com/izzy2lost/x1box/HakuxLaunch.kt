@@ -11,13 +11,16 @@ import java.io.File
 /**
  * Which core runs a game: xemu (the whole console under QEMU, :xemu) or the
  * hakuX core (an HLE Xbox kernel on FEX with an HLE GPU, android/hakux, in
- * :hakux). The global choice is PREF_CORE, the hakuX core unless set; a game's
+ * :hakux). The global choice is PREF_CORE, DEFAULT_CORE unless set; a game's
  * own override comes in as its runtime override, like every other per-game setting.
  */
 object HakuxLaunch {
   const val PREF_CORE = "setting_core"
   const val CORE_XEMU = "xemu"
   const val CORE_HAKUX = "hakux"
+  /* odin3: xemu, the core every game in ODIN3_COMPAT.md was measured on; a game
+   * that runs better on the hakuX core (Burnout 3) gets it as its own override. */
+  const val DEFAULT_CORE = CORE_XEMU
   /** The library path (per-game settings key) of the game last launched, beside its dvdUri/dvdPath. */
   const val PREF_LAST_GAME = "last_game_relative_path"
 
@@ -29,7 +32,7 @@ object HakuxLaunch {
 
   /** The global core choice, before any game's override. */
   fun globalCore(prefs: SharedPreferences): String =
-    prefs.getString(PREF_CORE, CORE_HAKUX) ?: CORE_HAKUX
+    prefs.getString(PREF_CORE, DEFAULT_CORE) ?: DEFAULT_CORE
 
   /** The core for the game whose runtime overrides were just applied (startGame). */
   fun selectedCore(context: Context): String {
