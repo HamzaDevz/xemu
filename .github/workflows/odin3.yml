@@ -1,0 +1,197 @@
+# The Odin 3 build of this fork stays up to date with nobody touching it.
+# Every night: upstream master is merged into odin3; the merge must keep every change of ours
+# (keep_ours.py of HamzaDevz/eden) and the APK must build. All green: master is set to upstream,
+# odin3 takes the merge and the APK becomes an odin3-* release of this repository, which HamzaDevz/eden
+# (odin3-console workflow, publish.sh --check) takes into the console's manifest: the console installs
+# it by itself at its next boot. A push on odin3 is built and released the same way. Anything red stops
+# there: odin3, master and the console stay as they were, and GitHub mails the failure.
+name: odin3
+
+on:
+  push:
+    branches: [odin3]
+    paths-ignore: ["**.md"]
+  schedule:
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: odin3
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: https://github.com/izzy2lost/xemu.git
+  UPSTREAM_BRANCH: master
+  NIGHTLY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+
+jobs:
+  odin3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      HAS_KEY: ${{ secrets.ODIN3_DEBUG_KEYSTORE != '' }}
+    outputs:
+      sha: ${{ steps.checked.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge upstream
+        id: up
+        if: env.NIGHTLY == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "odin3-ci"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM"
+          git fetch -q upstream "$UPSTREAM_BRANCH"
+          up=$(git rev-parse "upstream/$UPSTREAM_BRANCH")
+          if git merge-base --is-ancestor "$up" HEAD; then
+            echo "Upstream ${up:0:10} is already in odin3." >> "$GITHUB_STEP_SUMMARY"
+            echo "merge=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git merge -q --no-edit -m "Merge upstream/$UPSTREAM_BRANCH into odin3 (${up:0:10})" "$up"; then
+            {
+              echo "### Upstream ${up:0:10}: conflicts to resolve by hand"
+              git diff --name-only --diff-filter=U | sed 's/^/- /'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "merge=$up" >> "$GITHUB_OUTPUT"
+
+      - name: Our changes survive every merge
+        if: steps.up.outputs.merge != 'none'
+        env:
+          FROM: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/keep_ours.py" \
+            https://raw.githubusercontent.com/HamzaDevz/eden/odin3/tools/odin3/keep_ours.py
+          from=$FROM
+          [ "$NIGHTLY" = true ] && from=$(git rev-parse origin/odin3)
+          git cat-file -e "$from^{commit}" 2>/dev/null || from=$(git rev-parse HEAD~1)
+          status=0
+          for m in $(git rev-list --merges --first-parent "$from..HEAD"); do
+            base=$(git merge-base "$m^1" "$m^2")
+            echo "::group::$(git log -1 --format='%h %s' "$m")"
+            python3 "$RUNNER_TEMP/keep_ours.py" "$base" "$m^1" "$m^2" "$m" | tee -a "$GITHUB_STEP_SUMMARY" || status=1
+            echo "::endgroup::"
+          done
+          exit $status
+
+      - name: Submodules
+        if: steps.up.outputs.merge != 'none'
+        run: git submodule update --init --recursive --jobs 8
+
+      - name: Free disk space
+        if: steps.up.outputs.merge != 'none'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          df -h / | tail -n 1
+
+      - uses: actions/setup-java@v4
+        if: steps.up.outputs.merge != 'none'
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: The console's signing key
+        if: steps.up.outputs.merge != 'none'
+        env:
+          KEYSTORE: ${{ secrets.ODIN3_DEBUG_KEYSTORE }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$KEYSTORE" ]; then
+            echo "$KEYSTORE" | base64 -d > ~/.android/debug.keystore
+          elif true; then
+            echo "::warning::No ODIN3_DEBUG_KEYSTORE secret: the APK is built and checked, never released"
+          fi
+
+      - name: Build tools
+        if: steps.up.outputs.merge != 'none'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ccache meson ninja-build > /dev/null
+          (yes 2> /dev/null || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;30.0.15729638" "cmake;3.31.6" > /dev/null || true
+
+      - name: Restore dependency and compiler caches
+        if: steps.up.outputs.merge != 'none'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.ccache
+            ~/.gradle/caches
+          key: odin3-${{ github.sha }}
+          restore-keys: odin3-
+
+      - name: Build the Odin 3 APK
+        id: build
+        if: steps.up.outputs.merge != 'none'
+        env:
+          CCACHE_DIR: /home/runner/.ccache
+          CCACHE_MAXSIZE: 3G
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          set -euo pipefail
+          cd android
+          ./gradlew assembleOdin3 --console=plain
+          cp app/build/outputs/apk/odin3/app-odin3.apk "$RUNNER_TEMP/odin3.apk"
+          ccache -s | tail -n 3
+
+      - name: Keep the caches, even from a failed build
+        if: always() && steps.build.outcome != 'skipped'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.ccache
+            ~/.gradle/caches
+          key: odin3-${{ github.sha }}-${{ github.run_attempt }}
+
+      - uses: actions/upload-artifact@v4
+        if: steps.up.outputs.merge != 'none'
+        with:
+          name: odin3-apk
+          path: ${{ runner.temp }}/odin3.apk
+          retention-days: 7
+
+      - name: Take upstream into master and odin3
+        if: steps.up.outputs.merge != 'none' && env.NIGHTLY == 'true'
+        run: |
+          set -euo pipefail
+          git push origin HEAD:refs/heads/odin3
+          git push -f origin "upstream/$UPSTREAM_BRANCH:refs/heads/$UPSTREAM_BRANCH"
+          echo "odin3 and $UPSTREAM_BRANCH now carry upstream ${{ steps.up.outputs.merge }}." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Name the released commit
+        id: checked
+        if: steps.up.outputs.merge != 'none' && (env.HAS_KEY == 'true' || 'true' == 'false')
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: odin3
+    if: needs.odin3.outputs.sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: odin3-apk
+
+      - name: Release the APK for the console
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.odin3.outputs.sha }}
+        run: |
+          set -euo pipefail
+          tag=odin3-$(date -u +%Y%m%d-%H%M)-${SHA:0:10}
+          name=${GITHUB_REPOSITORY#*/}-odin3-${SHA:0:10}.apk
+          mv odin3.apk "$name"
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$SHA" --latest=false \
+            --title "Odin 3 : ${SHA:0:10}" \
+            --notes "Built and checked by the odin3 workflow; HamzaDevz/eden puts it in the console's manifest." "$name"
+          echo "Released $tag: the console takes it at its next boot once HamzaDevz/eden has checked it." >> "$GITHUB_STEP_SUMMARY"
