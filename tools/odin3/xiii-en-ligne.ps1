@@ -15,6 +15,7 @@ $ProgressPreference = 'SilentlyContinue'
 $Name = 'XIII en ligne'
 $Dir = if ($env:XIII_DIR) { $env:XIII_DIR } else { Join-Path $env:LOCALAPPDATA 'XIII-en-ligne' }
 $Relay = if ($env:XIII_RELAY) { $env:XIII_RELAY } else { 'de-1.lan.xemu.app:9938' }
+$Port = 9368
 $XemuZip = 'https://github.com/xemu-project/xemu/releases/latest/download/xemu-win-x86_64-release.zip'
 $HddZip = 'https://github.com/xemu-project/xemu-hdd-image/releases/latest/download/xbox_hdd.qcow2.zip'
 
@@ -111,15 +112,15 @@ surface_scale = 2
 [display.window]
 fullscreen_on_startup = true
 
-# System Link par Internet : chaque trame Ethernet de la console part en UDP vers le relais public de xemu,
-# qui la passe aux autres consoles branchées dessus (l'Odin 3 de Hamza y est en mode « rejoindre »).
+# System Link par Internet : chaque trame Ethernet de la console part en UDP vers le pont du lanceur, qui la
+# passe au relais public de xemu, et lui aux autres consoles branchées dessus (l'Odin 3 de Hamza comprise).
 [net]
 enable = true
 backend = 'udp'
 
 [net.udp]
-bind_addr = '0.0.0.0:9368'
-remote_addr = $(T $Relay)
+bind_addr = '127.0.0.1:$Port'
+remote_addr = '127.0.0.1:$($Port + 1)'
 
 [sys.files]
 bootrom_path = $(T $Mcpx)
@@ -131,12 +132,99 @@ dvd_path = $(T $Iso)
 [IO.File]::WriteAllText((Join-Path $XemuDir 'xemu.toml'), $toml, (New-Object Text.UTF8Encoding $false))
 Say "Réglages écrits (relais $Relay)"
 
+# --- lanceur : xemu derrière un petit pont vers le relais -------------------------------------------------
+# Le relais oublie une console muette au bout d'environ une minute (partie hébergée qui attend un joueur,
+# long chargement) : les autres ne la voient plus. xemu parle donc à un pont local (127.0.0.1), qui passe ses
+# trames au relais et inversement, et qui toutes les 15 s envoie au relais une trame Ethernet minimale vers une
+# adresse MAC que personne n'a (toutes les consoles l'ignorent). Windows ne laisse pas un autre programme
+# envoyer depuis le port de xemu, d'où le pont.
+function Q1($s) { "'" + ($s -replace "'", "''") + "'" }
+$RelayHost, $RelayPort = $Relay -split ':'
+$Bridge = $Port + 1
+$Launcher = Join-Path $Dir 'lancer.ps1'
+$BridgeCs = Join-Path $Dir 'pont.cs'
+$cs = @'
+using System;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+
+public static class X1Pont {
+  public static void Run(int bridgePort, int xemuPort, string host, int port, string exe, string dir) {
+    Socket lan = Udp(new IPEndPoint(IPAddress.Loopback, bridgePort));
+    Socket wan = Udp(new IPEndPoint(IPAddress.Any, 0));
+    IPEndPoint toXemu = new IPEndPoint(IPAddress.Loopback, xemuPort);
+    IPEndPoint[] relay = new IPEndPoint[1];
+    Pump(lan, delegate(byte[] b, int n) { IPEndPoint r = relay[0]; if (r != null) wan.SendTo(b, n, SocketFlags.None, r); });
+    Pump(wan, delegate(byte[] b, int n) { lan.SendTo(b, n, SocketFlags.None, toXemu); });
+    byte[] keep = new byte[60];
+    byte[] head = { 2, 88, 49, 76, 0, 0, 2, 88, 49, 76, 0, 3, 0x88, 0xb5 };
+    Buffer.BlockCopy(head, 0, keep, 0, head.Length);
+    byte[] tag = System.Text.Encoding.ASCII.GetBytes("X1LAN-KEEPALIVE");
+    Buffer.BlockCopy(tag, 0, keep, head.Length, tag.Length);
+    ProcessStartInfo si = new ProcessStartInfo(exe);
+    si.WorkingDirectory = dir;
+    si.UseShellExecute = false;
+    Process xemu = Process.Start(si);
+    do {
+      try {
+        foreach (IPAddress a in Dns.GetHostAddresses(host)) {
+          if (a.AddressFamily == AddressFamily.InterNetwork) { relay[0] = new IPEndPoint(a, port); break; }
+        }
+        if (relay[0] != null) wan.SendTo(keep, relay[0]);
+      } catch (Exception) { }
+    } while (!xemu.WaitForExit(15000));
+  }
+
+  static Socket Udp(IPEndPoint at) {
+    Socket s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+    s.IOControl(-1744830452, new byte[] { 0 }, null);  // SIO_UDP_CONNRESET coupé : un ICMP ne casse pas la réception
+    s.Bind(at);
+    return s;
+  }
+
+  delegate void Sink(byte[] b, int n);
+
+  static void Pump(Socket from, Sink to) {
+    Thread t = new Thread(delegate() {
+      byte[] b = new byte[65536];
+      EndPoint any = new IPEndPoint(IPAddress.Any, 0);
+      while (true) {
+        int n;
+        try { n = from.ReceiveFrom(b, ref any); } catch (Exception) { Thread.Sleep(10); continue; }
+        try { to(b, n); } catch (Exception) { }
+      }
+    });
+    t.IsBackground = true;
+    t.Start();
+  }
+}
+'@
+[IO.File]::WriteAllText($BridgeCs, $cs, (New-Object Text.UTF8Encoding $false))
+Add-Type -TypeDefinition $cs  # vérifie dès l'installation que le pont compile
+$launch = @'
+try {
+  Add-Type -TypeDefinition ([IO.File]::ReadAllText(__CS__))
+  [X1Pont]::Run(__BRIDGE__, __PORT__, __HOST__, __RPORT__, __EXE__, __DIR__)
+} catch {
+  "$(Get-Date) $_" | Out-File -Append -FilePath __LOG__
+  if (-not (Get-Process xemu -ErrorAction SilentlyContinue)) { Start-Process -FilePath __EXE__ -WorkingDirectory __DIR__ }
+}
+'@
+$launch = $launch.Replace('__CS__', (Q1 $BridgeCs)).Replace('__BRIDGE__', $Bridge).Replace('__PORT__', $Port).Replace('__HOST__', (Q1 $RelayHost)).Replace('__RPORT__', $RelayPort).Replace('__EXE__', (Q1 $Exe.FullName)).Replace('__DIR__', (Q1 $XemuDir)).Replace('__LOG__', (Q1 (Join-Path $Dir 'lancer.log')))
+[IO.File]::WriteAllText($Launcher, $launch, (New-Object Text.UTF8Encoding $true))
+$Ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$PsArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Launcher`""
+
 # --- raccourci sur le Bureau -------------------------------------------------------------------------
 $sh = New-Object -ComObject WScript.Shell
 $lnk = $sh.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) "$Name.lnk"))
-$lnk.TargetPath = $Exe.FullName
+$lnk.TargetPath = $Ps
+$lnk.Arguments = $PsArgs
 $lnk.WorkingDirectory = $XemuDir
 $lnk.IconLocation = $Exe.FullName
+$lnk.WindowStyle = 7
 $lnk.Save()
 Say 'Raccourci « XIII en ligne » sur le Bureau'
 
@@ -151,14 +239,31 @@ function Crc32([byte[]]$data) {
   }
   return $crc -bxor 4294967295
 }
-function Add-SteamShortcut($vdf, $exePath, $startDir) {
+function Add-SteamShortcut($vdf, $exePath, $opts, $startDir, $icon) {
   $utf8 = New-Object Text.UTF8Encoding $false
+  $L = [Text.Encoding]::GetEncoding(28591)
   $bytes = if (Test-Path $vdf) { [IO.File]::ReadAllBytes($vdf) } else { [byte[]](@(0) + $utf8.GetBytes('shortcuts') + @(0, 8, 8)) }
-  $latin = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
-  if ($latin -match "(?i)\x01appname\x00$([regex]::Escape($Name))\x00") { return 'déjà là' }
+  $latin = $L.GetString($bytes)
+  $exeQ = '"' + $exePath + '"'
+  $dirQ = '"' + $startDir + '\"'
+  $m = [regex]::Match($latin, "(?i)\x01appname\x00$([regex]::Escape($Name))\x00")
+  if ($m.Success) {
+    # Entrée d'une version précédente du script : elle prend le lanceur actuel, le reste ne bouge pas.
+    $end = $latin.IndexOf("`0tags`0", $m.Index)
+    if ($end -lt 0) { return 'fichier Steam inattendu, laissé tel quel' }
+    $seg = $latin.Substring($m.Index, $end - $m.Index)
+    foreach ($kv in @(@('exe', $exeQ), @('startdir', $dirQ), @('icon', $icon), @('launchoptions', $opts))) {
+      $val = $L.GetString($utf8.GetBytes($kv[1])).Replace('$', '$$')
+      $seg = [regex]::Replace($seg, "(?i)(\x01$($kv[0])\x00)[^\x00]*\x00", '${1}' + $val + "`0")
+    }
+    $new = $latin.Substring(0, $m.Index) + $seg + $latin.Substring($end)
+    if ($new -eq $latin) { return 'déjà là' }
+    Copy-Item $vdf "$vdf.avant-xiii" -Force
+    [IO.File]::WriteAllBytes($vdf, $L.GetBytes($new))
+    return 'mis à jour'
+  }
   if ($bytes.Length -lt 2 -or $bytes[-1] -ne 8 -or $bytes[-2] -ne 8) { return 'fichier Steam inattendu, laissé tel quel' }
   $index = ([regex]::Matches($latin, '(?i)\x01appname\x00')).Count
-  $exeQ = '"' + $exePath + '"'
   $appid = (Crc32 $utf8.GetBytes($exeQ + $Name)) -bor 2147483648
   $e = New-Object System.Collections.Generic.List[byte]
   function VdfKey([byte]$type, $k) { $e.Add($type); $e.AddRange($utf8.GetBytes($k)); $e.Add(0) }
@@ -168,10 +273,10 @@ function Add-SteamShortcut($vdf, $exePath, $startDir) {
   VdfInt 'appid' $appid
   VdfStr 'AppName' $Name
   VdfStr 'Exe' $exeQ
-  VdfStr 'StartDir' ('"' + $startDir + '\"')
-  VdfStr 'icon' $exePath
+  VdfStr 'StartDir' $dirQ
+  VdfStr 'icon' $icon
   VdfStr 'ShortcutPath' ''
-  VdfStr 'LaunchOptions' ''
+  VdfStr 'LaunchOptions' $opts
   VdfInt 'IsHidden' 0
   VdfInt 'AllowDesktopConfig' 1
   VdfInt 'AllowOverlay' 1
@@ -208,7 +313,7 @@ if (-not $env:XIII_NOSTEAM) {
       Write-Host "Steam ne s'est pas fermé : pas de raccourci Steam (le raccourci du Bureau suffit)."
     } else {
       foreach ($u in Get-ChildItem (Join-Path $steamDir 'userdata') -Directory | Where-Object { $_.Name -match '^\d+$' -and $_.Name -ne '0' }) {
-        $r = Add-SteamShortcut (Join-Path $u.FullName 'config\shortcuts.vdf') $Exe.FullName $XemuDir
+        $r = Add-SteamShortcut (Join-Path $u.FullName 'config\shortcuts.vdf') $Ps $PsArgs $XemuDir $Exe.FullName
         Say "Steam ($($u.Name)) : $r"
       }
       if ($wasRunning) { Start-Process $steamExe }
@@ -220,5 +325,5 @@ if (-not $env:XIII_NOSTEAM) {
 
 Write-Host ''
 Write-Host 'Prêt. Dans XIII : Multijoueur > System Link, puis rejoindre la partie de Hamza (ou en créer une).' -ForegroundColor Cyan
-Write-Host 'Si Windows demande l''accès réseau pour xemu, clique Autoriser. Ctrl+Alt+F : plein écran ou fenêtre.'
-if (-not $env:XIII_NOLAUNCH) { Start-Process -FilePath $Exe.FullName -WorkingDirectory $XemuDir }
+Write-Host 'Si Windows demande l''accès réseau (xemu ou PowerShell), clique Autoriser. Ctrl+Alt+F : plein écran ou fenêtre.'
+if (-not $env:XIII_NOLAUNCH) { Start-Process -FilePath $Ps -ArgumentList $PsArgs -WorkingDirectory $XemuDir }
