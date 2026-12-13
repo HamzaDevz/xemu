@@ -342,6 +342,7 @@ class Relay {
         continue;
       }
       if (cfg_.mode == Mode::Join) {
+        memcpy(guest_mac_, buf + 6, 6);
         SendTo(host_addr_, buf, n);
         continue;
       }
@@ -621,6 +622,11 @@ class Relay {
     }
     if (cfg_.mode == Mode::Join) {
       SendCtl(host_addr_, kCtlHello);
+      // A host that never acks is xemu's public relay or a desktop xemu: the relay drops the 4-byte
+      // hello and forgets a silent client, so a guest waiting in a menu would never see the other
+      // side's broadcasts. Keep this console known with a minimum Ethernet frame sent to a MAC
+      // nobody owns (every NIC filters it out).
+      if (!connected_) SendKeepAliveFrame();
       if (connected_ && now - last_ack_ > kHostTimeoutMs) {
         connected_ = false;
         LAN_WARN("System Link host %s stopped answering",
@@ -652,6 +658,15 @@ class Relay {
     SendTo(to, pkt, sizeof(pkt));
   }
 
+  void SendKeepAliveFrame() {
+    uint8_t frame[60] = {0x02, 'X', '1', 'L', 0, 0};  // locally administered unicast MAC
+    memcpy(frame + 6, guest_mac_, 6);  // the guest's own MAC, so a learning relay maps it here
+    frame[12] = 0x88;                  // IEEE local experimental EtherType
+    frame[13] = 0xb5;
+    memcpy(frame + kEthHeaderSize, "X1LAN-KEEPALIVE", 15);
+    SendTo(host_addr_, frame, sizeof(frame));
+  }
+
   void SendTo(const sockaddr_in& to, const uint8_t* buf, ssize_t n) {
     // Dropping on a full socket buffer is what a real switch does too; the
     // games' own protocols retransmit.
@@ -673,6 +688,8 @@ class Relay {
   sockaddr_in host_addr_ = {};
   bool connected_ = false;
   int64_t last_ack_ = 0;
+  // Source MAC of the keepalive frame: a locally administered one until the guest sends its own.
+  uint8_t guest_mac_[6] = {0x02, 'X', '1', 'L', 0, 1};
   bool dup_warned_ = false;
   std::string kai_name_;
   int64_t kai_started_ = 0;
