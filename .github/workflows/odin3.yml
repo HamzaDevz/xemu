@@ -105,9 +105,15 @@ jobs:
         env:
           KEYSTORE: ${{ secrets.ODIN3_DEBUG_KEYSTORE }}
         run: |
-          mkdir -p ~/.android
+          home=${ANDROID_USER_HOME:-$HOME/.android}
+          echo "ANDROID_USER_HOME=$home" >> "$GITHUB_ENV"
+          echo "Android variables: $(env | grep -o '^ANDROID[A-Z_]*' | sort | tr '\n' ' ')"
           if [ -n "$KEYSTORE" ]; then
-            echo "$KEYSTORE" | base64 -d > ~/.android/debug.keystore
+            for d in "$HOME/.android" "$home" ${ANDROID_SDK_HOME:+"$ANDROID_SDK_HOME/.android"} ${ANDROID_PREFS_ROOT:+"$ANDROID_PREFS_ROOT/.android"}; do
+              mkdir -p "$d"
+              echo "$KEYSTORE" | base64 -d > "$d/debug.keystore"
+            done
+            keytool -list -v -keystore "$home/debug.keystore" -storepass android | grep -m 1 'SHA256:'
           elif true; then
             echo "::warning::No ODIN3_DEBUG_KEYSTORE secret: the APK is built and checked, never released"
           fi
@@ -142,7 +148,11 @@ jobs:
           rustup target add aarch64-linux-android
           cd android
           ./gradlew assembleOdin3 --console=plain
-          cp app/build/outputs/apk/odin3/app-odin3.apk "$RUNNER_TEMP/odin3.apk"
+          if [ ! -f "$RUNNER_TEMP/odin3.apk" ]; then
+            find "$GITHUB_WORKSPACE" -path '*/build/*' -name '*.apk' -newer "$RUNNER_TEMP/stamp" | tee "$RUNNER_TEMP/apks"
+            apk=$(grep -v -e androidTest -e unsigned "$RUNNER_TEMP/apks" | grep -i -e release -e odin3 | head -n 1)
+            cp "$apk" "$RUNNER_TEMP/odin3.apk"
+          fi
           ccache -s | tail -n 3
 
       - name: Keep the caches, even from a failed build
