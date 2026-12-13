@@ -14,6 +14,7 @@
 # Scenario lines: rom <file> | wait <s> | btn <name> [ms] | stick|rstick <x> <y> <ms> | trig <lt|rt> <ms> |
 #   repeat <n> <line> | shot <name> | measure <label> ... end   (inputs between measure and end run while measuring)
 #   | rec <name> <s>   (films the screen for s seconds and counts the flicker with flicker.py, outside a measure)
+#   | bg <pad.sh args>   (an input that runs on the device while the next lines go on: a trigger held during rec)
 A=~/Library/Android/sdk/platform-tools/adb
 D=${0:A:h}
 # Same device lock as the other emulators' benches (/data/local/tmp/odin3.lock); our own copy, so a branch
@@ -120,6 +121,8 @@ step() {
     rom|""|\#*) ;;
     wait) sleep $2;;
     btn|stick|rstick|trig) pad "$@";;
+    bg) shift; focused || { echo "ABORT: X1 BOX lost the focus" | tee -a $OUT/summary.txt; exit 1; }
+      $A shell "nohup sh $T/pad.sh $* >/dev/null 2>&1 &";;
     shot) [ -z "$SEG" ] || { echo "a screenshot during a measure stalls SurfaceFlinger" >&2; exit 2; }; shot $2;;
     repeat) local n=$2; shift 2; for i in $(seq $n); do step "$@"; done;;
     measure) seg_begin $2;;

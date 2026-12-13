@@ -1,0 +1,73 @@
+# Ninja Gaiden: title -> New game (Normal) -> the opening skipped with Start -> chapter 1, measured while Ryu runs and strikes (the fifth Start leaves the chapter card; one more would open the pause menu)
+rom Ninja Gaiden (Europe, Australia) (En,Fr,De,Es,It).iso
+wait 30
+btn start 200
+wait 6
+btn start 200
+wait 6
+shot title
+btn start 200
+wait 4
+shot menu
+btn a 200
+wait 6
+shot new1
+btn a 200
+wait 6
+shot new2
+btn a 200
+wait 8
+shot normal
+btn a 200
+wait 15
+shot c01
+btn start 200
+wait 2
+shot c01s
+wait 15
+shot c02
+btn start 200
+wait 2
+shot c02s
+wait 15
+shot c03
+btn start 200
+wait 2
+shot c03s
+wait 15
+shot c04
+btn start 200
+wait 2
+shot c04s
+wait 15
+shot c05
+btn start 200
+wait 2
+shot c05s
+wait 5
+shot play
+measure play
+stick 0 -32767 3000
+btn x 150
+btn x 150
+btn y 300
+stick 32767 0 1500
+stick 0 -32767 3000
+btn x 150
+btn x 150
+btn x 150
+stick -32767 0 2000
+rstick 32767 0 1500
+stick 0 -32767 4000
+btn a 200
+btn x 150
+btn y 300
+stick 0 32767 3000
+rstick -32767 0 1500
+stick 0 -32767 4000
+btn x 150
+btn x 150
+end
+bg stick 0 -32767 6000
+rec play 12
+shot play2

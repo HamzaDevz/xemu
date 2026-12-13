@@ -1,0 +1,39 @@
+# Burnout 3: from boot through the profile into World Tour (USA, Downtown), Road Rage 1 with the first car,
+# then the race measured with the accelerator held, and filmed for the flicker count
+rom Burnout 3 - Takedown (Europe) (Fr,De,It).iso
+wait 60
+btn a 200
+wait 3
+btn start 200
+wait 3
+btn a 200
+wait 3
+btn a 200
+wait 3
+btn a 200
+wait 8
+shot mainmenu
+btn a 200
+wait 5
+btn a 200
+wait 5
+btn a 200
+wait 6
+shot event
+btn a 200
+wait 5
+shot e1
+btn a 200
+wait 5
+shot e2
+btn a 200
+wait 5
+shot e3
+wait 12
+shot start
+measure race
+repeat 4 trig rt 10000
+end
+bg trig rt 15000
+rec race 12
+shot race
