@@ -72,6 +72,10 @@ typedef struct NvNetState {
 
     QEMUTimer *autoneg_timer;
 
+    /* The guest hands rx buffers back without touching a register, so the frames QEMU queued
+     * while the ring was full are retried from here; without it the netdev stays paused. */
+    QEMUTimer *rx_retry_timer;
+
     /* Deprecated */
     uint8_t tx_ring_index;
     uint8_t rx_ring_index;
@@ -390,9 +394,25 @@ static bool nvnet_can_receive(NetClientState *nc)
 
     if (!can_rx) {
         trace_nvnet_cant_rx(rx_en, dma_en, link_en, buf_avail);
+        /* A full ring frees up within a frame; a stopped receiver can wait. */
+        if (!timer_pending(s->rx_retry_timer)) {
+            timer_mod(s->rx_retry_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+                                             (rx_en && dma_en && link_en ? 1 : 20));
+        }
     }
 
     return can_rx;
+}
+
+static void rx_retry_timer(void *opaque)
+{
+    NvNetState *s = opaque;
+    NetClientState *nc = qemu_get_queue(s->nic);
+
+    /* Re-arms itself while the guest still has no free buffer. */
+    if (nvnet_can_receive(nc)) {
+        qemu_flush_queued_packets(nc);
+    }
 }
 
 static ssize_t dma_packet_to_guest(NvNetState *s, const uint8_t *buf,
@@ -402,8 +422,9 @@ static ssize_t dma_packet_to_guest(NvNetState *s, const uint8_t *buf,
     NetClientState *nc = qemu_get_queue(s->nic);
     ssize_t rval;
 
+    /* 0 keeps the frame queued in QEMU until rx_retry_timer flushes it. */
     if (!nvnet_can_receive(nc)) {
-        return -1;
+        return 0;
     }
 
     set_dma_idle(s, false);
@@ -434,7 +455,7 @@ static ssize_t dma_packet_to_guest(NvNetState *s, const uint8_t *buf,
         rval = size;
     } else {
         NVNET_DPRINTF("Could not find free buffer!\n");
-        rval = -1;
+        rval = 0;
     }
 
     set_dma_idle(s, true);
@@ -916,6 +937,7 @@ static void nvnet_realize(PCIDevice *pci_dev, Error **errp)
     pci_register_bar(d, 1, PCI_BASE_ADDRESS_SPACE_IO, &s->io);
 
     qemu_macaddr_default_if_unset(&s->conf.macaddr);
+    s->rx_retry_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, rx_retry_timer, s);
     s->nic = qemu_new_nic(&nvnet_client_info, &s->conf,
                           object_get_typename(OBJECT(s)), dev->id,
                           &dev->mem_reentrancy_guard, s);
@@ -928,6 +950,7 @@ static void nvnet_uninit(PCIDevice *dev)
     NvNetState *s = NVNET(dev);
     qemu_del_nic(s->nic);
     timer_free(s->autoneg_timer);
+    timer_free(s->rx_retry_timer);
 }
 
 // clang-format off
