@@ -1,7 +1,9 @@
 # XIII en ligne avec Hamza (Odin 3, X1 BOX) : installe xemu officiel pour Windows, le règle sur le relais
 # System Link public de xemu, ajoute « XIII en ligne » au Bureau et à Steam (manette de la Legion Go S).
-# À lancer avec Win+R, en collant :
+# Le plus simple : double-cliquer XIII-en-ligne.exe (tools/odin3, qui télécharge ce script à jour et le lance).
+# Sinon Win+R, en collant :
 #   powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/HamzaDevz/xemu/odin3/tools/odin3/xiii-en-ligne.ps1 | iex"
+# Les réglages suivent la machine : console portable ou PC, carte graphique, écran, manette ou clavier.
 # Il faut ses propres fichiers Xbox (sous copyright, pas fournis) : le MCPX (512 octets), le BIOS (.bin de
 # 256 Ko ou 1 Mo) et le disque XIII (.iso). Le script les cherche dans Téléchargements, Bureau et Documents,
 # sinon il demande où ils sont. Le disque dur Xbox est l'image vierge et libre de droits de xemu.
@@ -22,7 +24,7 @@ $HddZip = 'https://github.com/xemu-project/xemu-hdd-image/releases/latest/downlo
 function Say($msg) { Write-Host "== $msg" -ForegroundColor Green }
 function Fail($msg) {
   Write-Host "!! $msg" -ForegroundColor Red
-  if (-not $env:XIII_NOLAUNCH) { Read-Host 'Entrée pour fermer' | Out-Null }
+  if (-not ($env:XIII_NOLAUNCH -or $env:XIII_EXE)) { Read-Host 'Entrée pour fermer' | Out-Null }  # l'exe attend lui-même
   throw $msg
 }
 
@@ -93,6 +95,62 @@ Say "MCPX  : $Mcpx"
 Say "BIOS  : $Flash"
 Say "XIII  : $Iso"
 
+# --- la machine : rendu, définition et commandes à sa mesure ----------------------------------------------
+# Console portable (Legion Go S, ROG Ally, Steam Deck…) : ×2 et sa manette. PC avec carte graphique : une
+# définition qui remplit l'écran (×3, ×4 en 4K). PC sans carte graphique : ×2, ou ×1 sur un vieil Intel. Vulkan
+# si Windows l'a, sinon OpenGL. Sans manette, le clavier tient le port 1 (en AZERTY, la touche A fait A) ;
+# relancer l'installation une fois la manette branchée la remet au port 1.
+function Get-Setup($model, [string[]]$gpus, [int]$height, [bool]$pad, [bool]$vulkan, [bool]$azerty) {
+  $handheld = $model -match 'Legion Go|ROG Ally|RC7[12]|Steam ?Deck|Jupiter|Galileo|Claw|AYANEO|ONEXPLAYER|GPD WIN'
+  $gpu = $gpus -join ' / '
+  $dgpu = $gpu -match 'GeForce|RTX|GTX|Quadro|Radeon RX|Radeon Pro|Arc\(TM\) A\d|Arc A\d'
+  if ($handheld) { $scale = 2 }
+  elseif ($dgpu) { $scale = [Math]::Max(2, [Math]::Min(4, [Math]::Ceiling($height / 480))) }
+  elseif ($gpu -match 'Radeon|Iris|Arc') { $scale = 2 }
+  else { $scale = 1 }
+  [pscustomobject]@{
+    Kind     = if ($handheld) { 'console portable' } elseif ($dgpu) { 'PC avec carte graphique' } else { 'PC sans carte graphique' }
+    Renderer = if ($vulkan) { 'VULKAN' } else { 'OPENGL' }
+    Scale    = [int]$scale
+    Keyboard = -not ($handheld -or $pad)
+    Azerty   = $azerty
+  }
+}
+
+Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class X1Manette {
+  [DllImport("xinput1_4.dll")] static extern int XInputGetState(int user, byte[] state);
+  public static bool Branchee() {
+    byte[] s = new byte[16];
+    try { for (int i = 0; i < 4; i++) if (XInputGetState(i, s) == 0) return true; } catch (System.Exception) { }
+    return false;
+  }
+}
+'@
+$sys = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+$prod = Get-CimInstance Win32_ComputerSystemProduct -ErrorAction SilentlyContinue
+$model = "$($sys.Manufacturer) $($sys.Model) $($prod.Version)".Trim()
+$vc = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
+$gpus = @($vc | Where-Object { $_.Name -notmatch 'Remote Display|Basic Render|Parsec|Virtual' } | ForEach-Object { $_.Name })
+$height = [int](@($vc | ForEach-Object { [int]$_.CurrentVerticalResolution }) + 0 | Measure-Object -Maximum).Maximum
+# Manette XInput branchée, ou manette HID (PlayStation…) ; pas les pilotes de manette virtuelle (ViGEm de Sunshine…).
+$pad = [X1Manette]::Branchee() -or [bool](Get-CimInstance Win32_PnPEntity -Filter "Status='OK'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.PNPClass -in 'HIDClass', 'XnaComposite', 'XboxComposite' -and
+    $_.Name -match 'game controller|contr.leur de jeu|gamepad|manette|DualSense|DualShock|Wireless Controller|XINPUT' })
+$vulkan = Test-Path (Join-Path $env:SystemRoot 'System32\vulkan-1.dll')
+$tip = @(@(Get-WinUserLanguageList -ErrorAction SilentlyContinue)[0].InputMethodTips)[0]
+$azerty = "$tip" -match ':000[01]0[48]0C$'
+$Setup = Get-Setup $model $gpus $height $pad $vulkan $azerty
+$cmd = if ($Setup.Keyboard) { 'clavier au port 1 (Entrée = Start, flèches = croix, touches A B X Y)' } else { 'manette au port 1' }
+Say "Machine : $model, $($gpus -join ' / ') ($($Setup.Kind)) : $($Setup.Renderer) ×$($Setup.Scale), $cmd"
+$InputToml = ''
+if ($Setup.Keyboard) {
+  $InputToml = "`n[input.bindings]`nport1 = 'keyboard'`n"
+  # SDL lit la position des touches (QWERTY) : en AZERTY, A et W sont à la place de Q et Z.
+  if ($Setup.Azerty) { $InputToml += "`n[input.keyboard_controller_scancode_map]`na = 20`nltrigger = 29`n" }
+}
+
 # --- réglages xemu (mode portable : xemu.toml à côté de xemu.exe) -----------------------------------------
 function T($s) { '"' + ($s -replace '\\', '\\' -replace '"', '\"') + '"' }
 $toml = @"
@@ -104,14 +162,14 @@ skip_boot_anim = true
 check = false
 
 [display]
-renderer = 'VULKAN'
+renderer = '$($Setup.Renderer)'
 
 [display.quality]
-surface_scale = 2
+surface_scale = $($Setup.Scale)
 
 [display.window]
 fullscreen_on_startup = true
-
+$InputToml
 # System Link par Internet : chaque trame Ethernet de la console part en UDP vers le pont du lanceur, qui la
 # passe au relais public de xemu, et lui aux autres consoles branchées dessus (l'Odin 3 de Hamza comprise).
 [net]
