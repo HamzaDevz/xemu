@@ -93,11 +93,11 @@ def threads():
 
 
 def guest_fps():
-    # The core logs "<flips/s> fps (<n> flips in <ms> ms)" every 5 s (tag xemu-fps)
+    # The core logs "<flips/s> fps (<n> flips in <ms> ms)" every 5 s (tag xemu-fps, hakuX-hle-fps for hakuX)
     vals = []
     try:
         for line in open(os.path.join(d, "fps.log"), errors="replace"):
-            f = line.split("xemu-fps:")[-1].split()
+            f = line.split("fps:", 1)[-1].split()
             if len(f) >= 2 and f[1] == "fps":
                 vals.append(float(f[0]))
     except FileNotFoundError:

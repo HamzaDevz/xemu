@@ -27,4 +27,5 @@ wait 10
 btn a 200
 wait 10
 end
+rec flicker 12
 shot play

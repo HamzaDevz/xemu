@@ -7,7 +7,7 @@
 #   LOCK_OWNER  owner in the shared Odin lock (default xbox); HOLD=1 keeps the lock for the runs that follow
 A=~/Library/Android/sdk/platform-tools/adb
 D=${0:A:h}
-LOCK=~/PhpstormProjects/vita3k/tools/odin3/lock.sh
+LOCK=${0:A:h}/lock.sh
 APK=${1:-${D:h:h}/android/app/build/outputs/apk/odin3/app-odin3.apk}
 PKG=${PKG:-com.izzy2lost.x1box.odin3}
 SRC=${SRC:-/storage/emulated/0/Android/data/com.izzy2lost.x1box/files/x1box}

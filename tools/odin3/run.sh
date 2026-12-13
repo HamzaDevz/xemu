@@ -9,11 +9,16 @@
 #   PREFS       "key=true key2=false": boolean app preferences for this run only (hidden options, A/B runs)
 #   HOLD=1      keep the lock for the next run of a series (the series releases it)
 #   LOCK_OWNER  owner in the shared Odin lock (default xbox)
+#   COOL        cool-down polls before the run (default 90, about 4 min; a series of short survey runs uses less)
+#   PREFS also takes typed values, key=int:2 or key=string:hakux (setting_core picks the core, xemu or hakux)
 # Scenario lines: rom <file> | wait <s> | btn <name> [ms] | stick|rstick <x> <y> <ms> | trig <lt|rt> <ms> |
 #   repeat <n> <line> | shot <name> | measure <label> ... end   (inputs between measure and end run while measuring)
+#   | rec <name> <s>   (films the screen for s seconds and counts the flicker with flicker.py, outside a measure)
 A=~/Library/Android/sdk/platform-tools/adb
 D=${0:A:h}
-LOCK=~/PhpstormProjects/vita3k/tools/odin3/lock.sh
+# Same device lock as the other emulators' benches (/data/local/tmp/odin3.lock); our own copy, so a branch
+# switch in another repository cannot take it away
+LOCK=$D/lock.sh
 NAME=$1; shift
 OUT=$D/runs/$NAME
 PKG=${PKG:-com.izzy2lost.x1box.odin3}
@@ -31,11 +36,14 @@ trap '$A shell pkill -f $T/poll.sh; [ "$KEEP" = 1 ] || $A shell am force-stop $P
   [ -f $OUT/prefs.xml ] && $A shell "run-as $PKG sh -c '\''cat > $P'\''" < $OUT/prefs.xml
   [ "$HOLD" = 1 ] || $LOCK release $OWNER' EXIT
 
-focused() { $A shell dumpsys window | grep mCurrentFocus | grep -q "$PKG/com.izzy2lost.x1box.MainActivity"; }
+# xemu runs in MainActivity (process :xemu), hakuX in hakux.HakuxCoreActivity (process :hakux)
+focused() { $A shell dumpsys window | grep mCurrentFocus | grep -qE "$PKG/com.izzy2lost.x1box.(MainActivity|hakux.HakuxCoreActivity)"; }
 pad() { focused || { echo "ABORT: X1 BOX lost the focus" | tee -a $OUT/summary.txt; exit 1; }; $A shell sh $T/pad.sh "$@"; }
+# The Odin has several displays: screencap and screenrecord need the built-in one's id
+DISP=$($A shell dumpsys SurfaceFlinger --display-id | head -1 | sed 's/Display \([0-9]*\).*/\1/')
 shot() {
   print "$1 $($A shell date +%T.%N | cut -c1-12)" >> $OUT/shots.txt
-  $A exec-out screencap -p > $OUT/$1.png && sips -Z 960 $OUT/$1.png --out $OUT/$1.png >/dev/null
+  $A exec-out screencap -d $DISP -p > $OUT/$1.png && sips -Z 960 $OUT/$1.png --out $OUT/$1.png >/dev/null
 }
 
 $A shell mkdir -p $T
@@ -47,15 +55,17 @@ if [ -n "$PREFS" ]; then
 import re, sys
 xml = open(sys.argv[1]).read()
 for kv in sys.argv[2:]:
-    k, v = kv.split("=")
-    xml = re.sub(r'\s*<boolean name="%s" value="\w+" />' % re.escape(k), "", xml)
-    xml = xml.replace("</map>", '    <boolean name="%s" value="%s" />\n</map>' % (k, v))
+    k, v = kv.split("=", 1)
+    t, v = v.split(":", 1) if ":" in v else ("boolean", v)
+    xml = re.sub(r'\s*<(boolean|int|string) name="%s"( value="[^"]*" />|>[^<]*</string>)' % re.escape(k), "", xml)
+    el = '<string name="%s">%s</string>' % (k, v) if t == "string" else '<%s name="%s" value="%s" />' % (t, k, v)
+    xml = xml.replace("</map>", "    %s\n</map>" % el)
 print(xml, end="")
 PY
   mv $OUT/prefs.xml.0 $OUT/prefs.xml
 fi
 # Start every run from a cool GPU and board so throttling does not depend on the previous run
-for i in $(seq 90); do
+for i in $(seq ${COOL:-90}); do
   [ $($A shell cat /sys/class/kgsl/kgsl-3d0/temp | tr -d '\r') -lt 40000 ] &&
     [ $($A shell cat /sys/class/power_supply/battery/temp | tr -d '\r') -lt 340 ] && break
   sleep 2
@@ -74,7 +84,7 @@ echo "pkg=$PKG version=$($A shell dumpsys package $PKG | sed -n 's/.*versionName
 game_layer() {
   local n
   for n in ${(u)${(f)"$($A shell dumpsys SurfaceFlinger --list | tr -d '\r' |
-      grep -oE "SurfaceView\[$PKG/com\.izzy2lost\.x1box\.MainActivity\]\(BLAST\)#[0-9]+")"}}; do
+      grep -oE "SurfaceView\[$PKG/com\.izzy2lost\.x1box\.[A-Za-z.]+\]\(BLAST\)#[0-9]+")"}}; do
     print -r -- "$($A shell "dumpsys SurfaceFlinger --latency '$n'" | awk 'NF==3 && $2>0 {c++} END {print c+0}') $n"
   done | sort -rn | head -1 | cut -d' ' -f2-
 }
@@ -82,8 +92,9 @@ LAYER=""
 SEG=""
 seg_begin() {
   SEG=$OUT/$1; mkdir -p $SEG
-  [ -n "$LAYER" ] || LAYER=$(game_layer)
-  PID=$($A shell pidof $PKG:xemu 2>/dev/null | tr -d '\r'); [ -n "$PID" ] || PID=$($A shell pidof $PKG | tr -d '\r')
+  # hakuX may recreate its SurfaceView when the game changes mode: pick the layer again for every segment
+  LAYER=$(game_layer)
+  PID=$($A shell "pidof $PKG:xemu || pidof $PKG:hakux || pidof $PKG" 2>/dev/null | tr -d '\r')
   $A shell "cat /proc/$PID/task/*/stat" > $SEG/threads_start.txt
   # The display mode the game set before the segment (VBLANK rate)
   $A logcat -d -s xemu-mode | tail -1 > $SEG/mode.log
@@ -96,7 +107,7 @@ seg_begin() {
 seg_end() {
   $A shell "cat /proc/$PID/task/*/stat" > $SEG/threads_end.txt
   echo $((SECONDS - T0)) > $SEG/duration
-  $A logcat -d -s xemu-fps > $SEG/fps.log
+  $A logcat -d -s xemu-fps hakuX-hle-fps > $SEG/fps.log
   # The nv2a phase, FIFO, surface and workload lines the core logs every 60 flips
   $A logcat -d -s hakuX-phase hakuX-cpu xemu-surf xemu-pace xemu-work xemu-gpu > $SEG/nv2a.log
   $A logcat -d -s xemu-mode >> $SEG/mode.log
@@ -113,6 +124,10 @@ step() {
     repeat) local n=$2; shift 2; for i in $(seq $n); do step "$@"; done;;
     measure) seg_begin $2;;
     end) seg_end;;
+    rec) [ -z "$SEG" ] || { echo "rec inside a measure" >&2; exit 2; }
+      $A shell screenrecord --display-id $DISP --time-limit $3 --bit-rate 12000000 /sdcard/Download/x1box-rec.mp4
+      $A pull /sdcard/Download/x1box-rec.mp4 $OUT/$2.mp4 >/dev/null; $A shell rm /sdcard/Download/x1box-rec.mp4
+      python3 -I $D/flicker.py $OUT/$2.mp4 | tee -a $OUT/summary.txt;;
     *) echo "unknown scenario line: $*" >&2; exit 2;;
   esac
 }

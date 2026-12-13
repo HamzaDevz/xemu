@@ -3,7 +3,9 @@
 # runs/<prefix>-<disc slug>/; prints each disc's measured segments. Same environment as run.sh (PKG, TARGET...).
 A=~/Library/Android/sdk/platform-tools/adb
 D=${0:A:h}
-LOCK=~/PhpstormProjects/vita3k/tools/odin3/lock.sh
+# Same device lock as the other emulators' benches (/data/local/tmp/odin3.lock); our own copy, so a branch
+# switch in another repository cannot take it away
+LOCK=$D/lock.sh
 ROMS=/storage/FBDD-1F17/Emulations/ROMs/xbox
 PREFIX=$1; shift
 OWNER=${LOCK_OWNER:-xbox}
