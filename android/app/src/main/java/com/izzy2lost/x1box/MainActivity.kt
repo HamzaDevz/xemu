@@ -421,12 +421,12 @@ class MainActivity : SDLActivity(), InputManager.InputDeviceListener {
 
   private fun setupSystemLink() {
     val prefs = getSharedPreferences("x1box_prefs", MODE_PRIVATE)
-    val mode = prefs.getString(SystemLink.PREF_MODE, SystemLink.MODE_OFF)
+    // The game's own System Link setting, as the native side reads it (runtime override first).
+    fun setting(key: String) = PerGameSettingsManager.getRuntimeOverride(this, key) ?: prefs.getString(key, null)
+    val mode = setting(SystemLink.PREF_MODE) ?: SystemLink.MODE_OFF
     if (mode != SystemLink.MODE_HOST && mode != SystemLink.MODE_JOIN && mode != SystemLink.MODE_AUTO &&
       mode != SystemLink.MODE_KAI) return
-    lanHostAddress = prefs.getString(
-      if (mode == SystemLink.MODE_KAI) SystemLink.PREF_KAI_HOST else SystemLink.PREF_HOST, "",
-    ).orEmpty()
+    lanHostAddress = setting(if (mode == SystemLink.MODE_KAI) SystemLink.PREF_KAI_HOST else SystemLink.PREF_HOST).orEmpty()
     if (mode == SystemLink.MODE_HOST || mode == SystemLink.MODE_AUTO) {
       // Wi-Fi drivers may filter broadcast frames to save power, and the
       // "Find" probes from joining devices are broadcasts (Auto may host).

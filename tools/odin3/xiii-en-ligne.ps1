@@ -1,0 +1,224 @@
+# XIII en ligne avec Hamza (Odin 3, X1 BOX) : installe xemu officiel pour Windows, le règle sur le relais
+# System Link public de xemu, ajoute « XIII en ligne » au Bureau et à Steam (manette de la Legion Go S).
+# À lancer avec Win+R, en collant :
+#   powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/HamzaDevz/xemu/odin3/tools/odin3/xiii-en-ligne.ps1 | iex"
+# Il faut ses propres fichiers Xbox (sous copyright, pas fournis) : le MCPX (512 octets), le BIOS (.bin de
+# 256 Ko ou 1 Mo) et le disque XIII (.iso). Le script les cherche dans Téléchargements, Bureau et Documents,
+# sinon il demande où ils sont. Le disque dur Xbox est l'image vierge et libre de droits de xemu.
+# Relancer le script met xemu à jour et refait les réglages. Variables pour les essais : XIII_DIR (dossier
+# d'installation), XIII_FILES (dossiers des fichiers Xbox, séparés par ;), XIII_RELAY (hôte:port), XIII_NOSTEAM=1, XIII_NOLAUNCH=1.
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$Name = 'XIII en ligne'
+$Dir = if ($env:XIII_DIR) { $env:XIII_DIR } else { Join-Path $env:LOCALAPPDATA 'XIII-en-ligne' }
+$Relay = if ($env:XIII_RELAY) { $env:XIII_RELAY } else { 'de-1.lan.xemu.app:9938' }
+$XemuZip = 'https://github.com/xemu-project/xemu/releases/latest/download/xemu-win-x86_64-release.zip'
+$HddZip = 'https://github.com/xemu-project/xemu-hdd-image/releases/latest/download/xbox_hdd.qcow2.zip'
+
+function Say($msg) { Write-Host "== $msg" -ForegroundColor Green }
+function Fail($msg) {
+  Write-Host "!! $msg" -ForegroundColor Red
+  if (-not $env:XIII_NOLAUNCH) { Read-Host 'Entrée pour fermer' | Out-Null }
+  throw $msg
+}
+
+New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+
+# --- xemu officiel (dernière version) ------------------------------------------------------------------
+Say 'Téléchargement de xemu (officiel, github.com/xemu-project)'
+$zip = Join-Path $Dir 'xemu.zip'
+Invoke-WebRequest -UseBasicParsing -Uri $XemuZip -OutFile $zip
+Get-Process xemu -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Dir\*" } | Stop-Process -Force
+Expand-Archive -Path $zip -DestinationPath (Join-Path $Dir 'xemu') -Force
+Remove-Item $zip
+$Exe = Get-ChildItem -Path (Join-Path $Dir 'xemu') -Recurse -Filter xemu.exe | Select-Object -First 1
+if (-not $Exe) { Fail "xemu.exe introuvable dans l'archive de xemu" }
+$XemuDir = $Exe.DirectoryName
+
+# --- disque dur Xbox vierge de xemu (libre de droits) ----------------------------------------------------
+$Hdd = Join-Path $Dir 'xbox_hdd.qcow2'
+if (-not (Test-Path $Hdd)) {
+  Say 'Disque dur Xbox vierge (xemu-hdd-image)'
+  $hz = Join-Path $Dir 'hdd.zip'
+  Invoke-WebRequest -UseBasicParsing -Uri $HddZip -OutFile $hz
+  Expand-Archive -Path $hz -DestinationPath $Dir -Force
+  Remove-Item $hz
+  if (-not (Test-Path $Hdd)) {
+    $q = Get-ChildItem -Path $Dir -Filter *.qcow2 | Select-Object -First 1
+    if ($q) { Move-Item $q.FullName $Hdd } else { Fail "Image de disque dur introuvable" }
+  }
+}
+
+# --- fichiers Xbox du joueur : MCPX, BIOS, XIII -------------------------------------------------------
+Add-Type -AssemblyName System.Windows.Forms
+$roots = if ($env:XIII_FILES) { $env:XIII_FILES -split ';' } else {
+  @([Environment]::GetFolderPath('UserProfile') + '\Downloads', [Environment]::GetFolderPath('Desktop'),
+    [Environment]::GetFolderPath('MyDocuments'), $Dir)
+}
+$found = foreach ($r in $roots | Where-Object { $_ -and (Test-Path $_) }) {
+  Get-ChildItem -Path $r -Recurse -Depth 3 -File -Include *.bin, *.iso -ErrorAction SilentlyContinue
+}
+$found = @($found)
+
+function Pick($title, $filter) {
+  $owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
+  $d = New-Object System.Windows.Forms.OpenFileDialog -Property @{ Title = $title; Filter = $filter }
+  try { if ($d.ShowDialog($owner) -eq 'OK') { return $d.FileName } } finally { $owner.Dispose() }
+  Fail "Fichier non choisi : $title"
+}
+function Best($files, $pattern) {
+  $named = @($files | Where-Object { $_.Name -match $pattern })
+  if ($named.Count) { return $named[0].FullName }
+  if ($files.Count) { return $files[0].FullName }
+  return $null
+}
+
+$Mcpx = Best @($found | Where-Object { $_.Extension -eq '.bin' -and $_.Length -eq 512 }) 'mcpx'
+if (-not $Mcpx) { $Mcpx = Pick 'Où est le MCPX Xbox (mcpx_1.0.bin, 512 octets) ?' 'MCPX (*.bin)|*.bin' }
+$Flash = Best @($found | Where-Object { $_.Extension -eq '.bin' -and ($_.Length -eq 262144 -or $_.Length -eq 1048576) }) 'complex|4627|5838|5713|4817|xbox|bios'
+if (-not $Flash) { $Flash = Pick 'Où est le BIOS Xbox (Complex_4627.bin, 256 Ko ou 1 Mo) ?' 'BIOS (*.bin)|*.bin' }
+$Iso = Best @($found | Where-Object { $_.Extension -eq '.iso' -and $_.Name -match 'XIII' }) 'usa|europe|fr'
+if (-not $Iso) { $Iso = Pick 'Où est le disque de XIII (.iso) ?' 'Disque Xbox (*.iso)|*.iso' }
+
+# Le MCPX et le BIOS sont recopiés dans le dossier du jeu ; l'ISO reste où elle est.
+$Bios = Join-Path $Dir 'bios'
+New-Item -ItemType Directory -Force -Path $Bios | Out-Null
+if ((Split-Path $Mcpx) -ne $Bios) { Copy-Item $Mcpx (Join-Path $Bios 'mcpx.bin') -Force; $Mcpx = Join-Path $Bios 'mcpx.bin' }
+if ((Split-Path $Flash) -ne $Bios) { Copy-Item $Flash (Join-Path $Bios 'flash.bin') -Force; $Flash = Join-Path $Bios 'flash.bin' }
+Say "MCPX  : $Mcpx"
+Say "BIOS  : $Flash"
+Say "XIII  : $Iso"
+
+# --- réglages xemu (mode portable : xemu.toml à côté de xemu.exe) -----------------------------------------
+function T($s) { '"' + ($s -replace '\\', '\\' -replace '"', '\"') + '"' }
+$toml = @"
+[general]
+show_welcome = false
+skip_boot_anim = true
+
+[general.updates]
+check = false
+
+[display]
+renderer = 'VULKAN'
+
+[display.quality]
+surface_scale = 2
+
+[display.window]
+fullscreen_on_startup = true
+
+# System Link par Internet : chaque trame Ethernet de la console part en UDP vers le relais public de xemu,
+# qui la passe aux autres consoles branchées dessus (l'Odin 3 de Hamza y est en mode « rejoindre »).
+[net]
+enable = true
+backend = 'udp'
+
+[net.udp]
+bind_addr = '0.0.0.0:9368'
+remote_addr = $(T $Relay)
+
+[sys.files]
+bootrom_path = $(T $Mcpx)
+flashrom_path = $(T $Flash)
+eeprom_path = $(T (Join-Path $Dir 'eeprom.bin'))
+hdd_path = $(T $Hdd)
+dvd_path = $(T $Iso)
+"@
+[IO.File]::WriteAllText((Join-Path $XemuDir 'xemu.toml'), $toml, (New-Object Text.UTF8Encoding $false))
+Say "Réglages écrits (relais $Relay)"
+
+# --- raccourci sur le Bureau -------------------------------------------------------------------------
+$sh = New-Object -ComObject WScript.Shell
+$lnk = $sh.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) "$Name.lnk"))
+$lnk.TargetPath = $Exe.FullName
+$lnk.WorkingDirectory = $XemuDir
+$lnk.IconLocation = $Exe.FullName
+$lnk.Save()
+Say 'Raccourci « XIII en ligne » sur le Bureau'
+
+# --- raccourci Steam (jeu non-Steam), pour Steam Input et le mode Big Picture -------------------------
+function Crc32([byte[]]$data) {
+  $crc = [long]4294967295
+  foreach ($b in $data) {
+    $crc = $crc -bxor $b
+    for ($i = 0; $i -lt 8; $i++) {
+      if ($crc -band 1) { $crc = ($crc -shr 1) -bxor 3988292384 } else { $crc = $crc -shr 1 }
+    }
+  }
+  return $crc -bxor 4294967295
+}
+function Add-SteamShortcut($vdf, $exePath, $startDir) {
+  $utf8 = New-Object Text.UTF8Encoding $false
+  $bytes = if (Test-Path $vdf) { [IO.File]::ReadAllBytes($vdf) } else { [byte[]](@(0) + $utf8.GetBytes('shortcuts') + @(0, 8, 8)) }
+  $latin = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+  if ($latin -match "(?i)\x01appname\x00$([regex]::Escape($Name))\x00") { return 'déjà là' }
+  if ($bytes.Length -lt 2 -or $bytes[-1] -ne 8 -or $bytes[-2] -ne 8) { return 'fichier Steam inattendu, laissé tel quel' }
+  $index = ([regex]::Matches($latin, '(?i)\x01appname\x00')).Count
+  $exeQ = '"' + $exePath + '"'
+  $appid = (Crc32 $utf8.GetBytes($exeQ + $Name)) -bor 2147483648
+  $e = New-Object System.Collections.Generic.List[byte]
+  function VdfKey([byte]$type, $k) { $e.Add($type); $e.AddRange($utf8.GetBytes($k)); $e.Add(0) }
+  function VdfStr($k, $v) { VdfKey 1 $k; $e.AddRange($utf8.GetBytes($v)); $e.Add(0) }
+  function VdfInt($k, [long]$v) { VdfKey 2 $k; $e.AddRange([BitConverter]::GetBytes([uint32]$v)) }
+  VdfKey 0 "$index"
+  VdfInt 'appid' $appid
+  VdfStr 'AppName' $Name
+  VdfStr 'Exe' $exeQ
+  VdfStr 'StartDir' ('"' + $startDir + '\"')
+  VdfStr 'icon' $exePath
+  VdfStr 'ShortcutPath' ''
+  VdfStr 'LaunchOptions' ''
+  VdfInt 'IsHidden' 0
+  VdfInt 'AllowDesktopConfig' 1
+  VdfInt 'AllowOverlay' 1
+  VdfInt 'OpenVR' 0
+  VdfInt 'Devkit' 0
+  VdfStr 'DevkitGameID' ''
+  VdfInt 'DevkitOverrideAppID' 0
+  VdfInt 'LastPlayTime' 0
+  VdfStr 'FlatpakAppID' ''
+  VdfKey 0 'tags'; $e.Add(8)
+  $e.Add(8)
+  $out = New-Object System.Collections.Generic.List[byte]
+  $out.AddRange([byte[]]$bytes[0..($bytes.Length - 3)])
+  $out.AddRange($e)
+  $out.Add(8); $out.Add(8)
+  New-Item -ItemType Directory -Force -Path (Split-Path $vdf) | Out-Null
+  if (Test-Path $vdf) { Copy-Item $vdf "$vdf.avant-xiii" -Force }
+  [IO.File]::WriteAllBytes($vdf, $out.ToArray())
+  return 'ajouté'
+}
+
+if (-not $env:XIII_NOSTEAM) {
+  $steamKey = Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue
+  if ($steamKey -and $steamKey.SteamPath -and (Test-Path ($steamKey.SteamPath + '\userdata'))) {
+    $steamDir = $steamKey.SteamPath -replace '/', '\'
+    $steamExe = Join-Path $steamDir 'steam.exe'
+    $wasRunning = [bool](Get-Process steam -ErrorAction SilentlyContinue)
+    if ($wasRunning) {
+      Say 'Steam se ferme le temps d''ajouter le jeu (il se rouvre ensuite)'
+      Start-Process $steamExe -ArgumentList '-shutdown'
+      for ($i = 0; $i -lt 60 -and (Get-Process steam -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
+    }
+    if (Get-Process steam -ErrorAction SilentlyContinue) {
+      Write-Host "Steam ne s'est pas fermé : pas de raccourci Steam (le raccourci du Bureau suffit)."
+    } else {
+      foreach ($u in Get-ChildItem (Join-Path $steamDir 'userdata') -Directory | Where-Object { $_.Name -match '^\d+$' -and $_.Name -ne '0' }) {
+        $r = Add-SteamShortcut (Join-Path $u.FullName 'config\shortcuts.vdf') $Exe.FullName $XemuDir
+        Say "Steam ($($u.Name)) : $r"
+      }
+      if ($wasRunning) { Start-Process $steamExe }
+    }
+  } else {
+    Write-Host 'Steam introuvable : seulement le raccourci du Bureau.'
+  }
+}
+
+Write-Host ''
+Write-Host 'Prêt. Dans XIII : Multijoueur > System Link, puis rejoindre la partie de Hamza (ou en créer une).' -ForegroundColor Cyan
+Write-Host 'Si Windows demande l''accès réseau pour xemu, clique Autoriser. Ctrl+Alt+F : plein écran ou fenêtre.'
+if (-not $env:XIII_NOLAUNCH) { Start-Process -FilePath $Exe.FullName -WorkingDirectory $XemuDir }

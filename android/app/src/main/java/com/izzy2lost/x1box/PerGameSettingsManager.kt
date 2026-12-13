@@ -30,6 +30,9 @@ object PerGameSettingsManager {
     "setting_skip_boot_anim",
     "setting_audio_driver",
     "setting_network_enable",
+    // System Link per game: XIII joins xemu's public relay while the rest keep the global mode.
+    SystemLink.PREF_MODE,
+    SystemLink.PREF_HOST,
     "draw_reorder",
     "draw_merge_v2",
     "async_compile",
@@ -64,6 +67,8 @@ object PerGameSettingsManager {
     val gameId = gameId(relativePath)
     val editor = prefs.edit()
     for (key in overridablePreferenceKeys) {
+      // A key the caller doesn't hold (the per-game screen has no System Link field) is kept.
+      if (key !in overrides) continue
       val value = overrides[key]
       if (value.isNullOrEmpty()) {
         editor.remove(storageKey(gameId, key))

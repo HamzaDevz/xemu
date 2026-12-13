@@ -176,11 +176,10 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
    * or it couldn't start (its event says why).
    */
   private fun lanArg(): String? {
-    val mode = prefs.getString(SystemLink.PREF_MODE, SystemLink.MODE_OFF)
+    val mode = setting(SystemLink.PREF_MODE) ?: SystemLink.MODE_OFF
     if (mode != SystemLink.MODE_HOST && mode != SystemLink.MODE_JOIN && mode != SystemLink.MODE_AUTO &&
       mode != SystemLink.MODE_KAI) return null
-    lanHost = prefs.getString(if (mode == SystemLink.MODE_KAI) SystemLink.PREF_KAI_HOST else SystemLink.PREF_HOST, "")
-      .orEmpty()
+    lanHost = setting(if (mode == SystemLink.MODE_KAI) SystemLink.PREF_KAI_HOST else SystemLink.PREF_HOST).orEmpty()
     if (mode == SystemLink.MODE_HOST || mode == SystemLink.MODE_AUTO) {
       // Wi-Fi drivers may filter broadcasts to save power, and the Find probes are broadcasts (Auto may host)
       val wifi = applicationContext.getSystemService(WIFI_SERVICE) as? android.net.wifi.WifiManager
