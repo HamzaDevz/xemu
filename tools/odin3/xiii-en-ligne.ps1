@@ -1,4 +1,5 @@
-# XIII en ligne avec Hamza (Odin 3, X1 BOX) : installe xemu officiel pour Windows, le règle sur le relais
+# XIII en ligne avec Hamza (Odin 3, X1 BOX) : installe xemu pour Windows (l'officiel, plus le correctif System
+# Link de l'Odin 3 : .github/workflows/xemu-win.yml), le règle sur le relais
 # System Link public de xemu, ajoute « XIII en ligne » au Bureau et à Steam (manette de la Legion Go S).
 # Le plus simple : double-cliquer XIII-en-ligne.exe (tools/odin3, qui télécharge ce script à jour et le lance).
 # Sinon Win+R, en collant :
@@ -18,7 +19,9 @@ $Name = 'XIII en ligne'
 $Dir = if ($env:XIII_DIR) { $env:XIII_DIR } else { Join-Path $env:LOCALAPPDATA 'XIII-en-ligne' }
 $Relay = if ($env:XIII_RELAY) { $env:XIII_RELAY } else { 'de-1.lan.xemu.app:9938' }
 $Port = 9368
-$XemuZip = 'https://github.com/xemu-project/xemu/releases/latest/download/xemu-win-x86_64-release.zip'
+# xemu officiel 0.8.140 plus le correctif nvnet de l'Odin (sans lui, une console dont la file de réception se
+# remplit pendant un chargement reste sourde : l'Odin ne voit pas la partie qu'elle héberge).
+$XemuZip = 'https://github.com/HamzaDevz/xemu/releases/download/xemu-win-systemlink/xemu-win-x86_64-release.zip'
 $HddZip = 'https://github.com/xemu-project/xemu-hdd-image/releases/latest/download/xbox_hdd.qcow2.zip'
 
 function Say($msg) { Write-Host "== $msg" -ForegroundColor Green }
@@ -30,8 +33,8 @@ function Fail($msg) {
 
 New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 
-# --- xemu officiel (dernière version) ------------------------------------------------------------------
-Say 'Téléchargement de xemu (officiel, github.com/xemu-project)'
+# --- xemu (officiel + correctif System Link) -------------------------------------------------------------
+Say 'Téléchargement de xemu (officiel + correctif System Link)'
 $zip = Join-Path $Dir 'xemu.zip'
 Invoke-WebRequest -UseBasicParsing -Uri $XemuZip -OutFile $zip
 Get-Process xemu -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Dir\*" } | Stop-Process -Force
