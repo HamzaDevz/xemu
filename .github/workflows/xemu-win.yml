@@ -1,0 +1,115 @@
+# xemu for Windows for "XIII en ligne" (tools/odin3/xiii-en-ligne.ps1): official xemu 0.8.140 plus our nvnet
+# fix (tools/odin3/xemu-win-nvnet.patch, from d088a1e218). Without it a desktop xemu whose rx ring fills up
+# during a System Link load stays deaf until restarted: an Odin 3 probing the relay while a Windows host loads
+# its map never sees that game. Built like the official x86_64 release (same toolchain image and options) and
+# published as the xemu-win-systemlink release of this repository, which the installer downloads.
+name: xemu-win
+
+on:
+  push:
+    branches: [odin3]
+    paths: [".github/workflows/xemu-win.yml", "tools/odin3/xemu-win-nvnet.patch"]
+  workflow_dispatch:
+
+concurrency:
+  group: xemu-win
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  XEMU_TAG: v0.8.140
+  RELEASE_TAG: xemu-win-systemlink
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    outputs:
+      pkg_version: ${{ steps.package.outputs.pkg_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: odin3
+      - uses: actions/checkout@v4
+        with:
+          repository: xemu-project/xemu
+          ref: ${{ env.XEMU_TAG }}
+          fetch-depth: 0
+          path: xemu
+      - name: Apply the nvnet fix and package the source
+        id: package
+        working-directory: xemu
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y meson zstd
+          git apply ../odin3/tools/odin3/xemu-win-nvnet.patch
+          git -c user.name=odin3-ci -c user.email=odin3-ci@users.noreply.github.com \
+            commit -qam "nvnet: a guest whose rx ring filled up hears the network again"
+          ver=$(git describe --tags --match 'v*'); ver=${ver#v}
+          pkg="xemu-$ver"
+          ./scripts/archive-source.sh "$pkg.tar" "./$pkg/"
+          git rev-parse HEAD | tr -d '\n' > XEMU_COMMIT
+          echo -n "$ver" > XEMU_VERSION
+          tar -r --file "$pkg.tar" --transform "s,^./,./$pkg/," ./XEMU_COMMIT ./XEMU_VERSION
+          zstd -q "$pkg.tar"
+          echo "pkg_version=$ver" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: src
+          path: xemu/xemu-${{ steps.package.outputs.pkg_version }}.tar.zst
+          compression-level: 0
+
+  build:
+    needs: source
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/xemu-project/xemu-win64-toolchain-gcc:sha-2881edd
+    defaults:
+      run:
+        shell: bash
+    env:
+      CROSSPREFIX: x86_64-w64-mingw32.static-
+      CROSSAR: x86_64-w64-mingw32.static-gcc-ar
+      LTO_CACHE_DIR: /tmp/xemu-lto-ccache
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: src
+      - name: Compile (official x86_64 release options)
+        run: |
+          set -euo pipefail
+          apt-get update -q && apt-get install -qy curl zip
+          tar -xf xemu-${{ needs.source.outputs.pkg_version }}.tar.zst --strip-components=2
+          mkdir -p "$LTO_CACHE_DIR"
+          ./build.sh -p win64-cross --extra-cflags="-flto-incremental=${LTO_CACHE_DIR} -flto-partition=cache" \
+            -Db_lto=true -Dx86_version=3
+          ${CROSSPREFIX}strip dist/xemu.exe
+          (cd dist && zip -qr ../xemu-win-x86_64-release.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xemu-win
+          path: xemu-win-x86_64-release.zip
+          compression-level: 0
+
+  release:
+    needs: [source, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: xemu-win
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          notes="xemu ${{ needs.source.outputs.pkg_version }} for Windows: official $XEMU_TAG plus the nvnet rx-ring fix (System Link over the internet with the Odin 3). Built from ${{ github.sha }}."
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" xemu-win-x86_64-release.zip --clobber
+            gh release edit "$RELEASE_TAG" --notes "$notes"
+          else
+            gh release create "$RELEASE_TAG" xemu-win-x86_64-release.zip --target "${{ github.sha }}" \
+              --title "xemu for Windows, System Link fix" --notes "$notes" --latest=false
+          fi
