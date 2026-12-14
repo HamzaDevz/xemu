@@ -2283,10 +2283,13 @@ class GameLibraryActivity : AppCompatActivity() {
           stack.add(child to (prefix + name + "/"))
           continue
         }
-        if (!child.isFile || !isSupportedGame(name)) {
+        if (!child.isFile) {
           continue
         }
         val sizeBytes = child.length()
+        if (!isSupportedGame(name, sizeBytes)) {
+          continue
+        }
         val discImageFormat = resolveDiscImageFormat(child.uri, name, sizeBytes, seenDiscFormatKeys)
         val xbe = if (discImageFormat == DiscImageFormat.XISO ||
           discImageFormat == DiscImageFormat.REGULAR_ISO ||
@@ -2513,12 +2516,17 @@ class GameLibraryActivity : AppCompatActivity() {
     return true
   }
 
-  private fun isSupportedGame(name: String): Boolean {
+  private fun isSupportedGame(name: String, sizeBytes: Long): Boolean {
     val lower = name.lowercase(Locale.ROOT)
     if (lower.endsWith(".xiso.iso")) {
       return true
     }
     val ext = lower.substringAfterLast('.', "")
+    // A .bin this small is the console's own firmware kept next to the games (512 B MCPX,
+    // 256 KB-1 MB BIOS, the one folder the setup wizard reads them from), not a Chihiro image.
+    if (ext == "bin" && sizeBytes < 16L * 1024 * 1024) {
+      return false
+    }
     return ext.isNotEmpty() && gameExts.contains(ext)
   }
 

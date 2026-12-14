@@ -16,6 +16,10 @@
   <string name="setup_mcpx_title">MCPX Boot ROM</string>
   <string name="setup_mcpx_body">Choose the MCPX boot ROM file for your console. The wizard verifies the required 512-byte mcpx_1.0.bin MD5.</string>
   <string name="setup_pick_mcpx">Choose MCPX ROM</string>
+  <string name="setup_find_all">Find everything in a folder</string>
+  <string name="setup_find_all_body">Pick the folder holding your MCPX, BIOS and games: everything is set from it, and a blank hard disk is downloaded if the folder has none. Or choose each file below.</string>
+  <string name="setup_find_all_searching">Looking through the folder…</string>
+  <string name="setup_find_all_missing">Not found in that folder: %1$s</string>
   <string name="setup_mcpx_value">MCPX ROM: %1$s</string>
   <string name="setup_mcpx_verified">Verified MCPX boot ROM</string>
   <string name="setup_mcpx_copy_failed">Failed to copy MCPX ROM</string>

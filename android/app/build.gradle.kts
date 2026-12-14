@@ -188,7 +188,8 @@ android {
      */
     create("odin3") {
       initWith(getByName("release"))
-      applicationIdSuffix = ".odin3"
+      /* -Podin3.idSuffix=.frere installs a fresh copy next to the console's own, as a new player's phone. */
+      applicationIdSuffix = providers.gradleProperty("odin3.idSuffix").orNull ?: ".odin3"
       isDebuggable = true
       isMinifyEnabled = false
       isShrinkResources = false

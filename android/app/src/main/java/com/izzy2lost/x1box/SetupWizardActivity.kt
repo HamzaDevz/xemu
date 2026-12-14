@@ -3,6 +3,7 @@ package com.izzy2lost.x1box
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.text.format.Formatter
 import android.view.View
 import android.widget.TextView
@@ -15,8 +16,11 @@ import com.google.android.material.button.MaterialButton
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.zip.ZipInputStream
 
 class SetupWizardActivity : AppCompatActivity() {
   companion object {
@@ -26,6 +30,10 @@ class SetupWizardActivity : AppCompatActivity() {
 
     /* Xbox flash/BIOS dumps are 256 KB, 512 KB or 1 MB. */
     private val VALID_FLASH_SIZE_BYTES = setOf(262144L, 524288L, 1048576L)
+
+    /* xemu's blank, formatted hard disk (free to share), the one the Windows installer of tools/odin3 uses. */
+    private const val BLANK_HDD_URL =
+      "https://github.com/xemu-project/xemu-hdd-image/releases/latest/download/xbox_hdd.qcow2.zip"
 
     /** Ask for xemu's files even though the global core is hakuX (a game set to xemu). */
     const val EXTRA_REQUIRE_XEMU_FILES = "requireXemuFiles"
@@ -167,6 +175,11 @@ class SetupWizardActivity : AppCompatActivity() {
       }
     }
 
+  private val pickEverything =
+    registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+      if (uri != null) findEverything(uri)
+    }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     DebugLog.initialize(this)
@@ -230,6 +243,7 @@ class SetupWizardActivity : AppCompatActivity() {
     val btnPickHdd: MaterialButton = findViewById(R.id.btn_pick_hdd)
     val btnPickDisc: MaterialButton = findViewById(R.id.btn_pick_disc)
 
+    findViewById<MaterialButton>(R.id.btn_find_all).setOnClickListener { pickEverything.launch(gamesFolderUri) }
     btnPickMcpx.setOnClickListener { pickMcpx.launch(arrayOf("application/octet-stream")) }
     btnPickFlash.setOnClickListener { pickFlash.launch(arrayOf("application/octet-stream")) }
     btnPickHdd.setOnClickListener { pickHdd.launch(arrayOf("application/x-qcow2", "application/octet-stream")) }
@@ -454,6 +468,142 @@ class SetupWizardActivity : AppCompatActivity() {
     } catch (e: IOException) {
       DebugLog.e("xemu-android", e) { "Copy failed for $destName" }
       null
+    }
+  }
+
+  private class FoundFile(val uri: Uri, val name: String, val size: Long) {
+    val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+  }
+
+  /**
+   * One folder holding the player's own files: MCPX, BIOS and games, maybe a hard disk image. Everything is
+   * set from it, a blank hard disk is downloaded when it holds none, and setup finishes by itself; what is
+   * missing is said and its step shown.
+   */
+  private fun findEverything(tree: Uri) {
+    if (isCopying) return
+    persistUriPermission(tree)
+    gamesFolderUri = tree
+    prefs.edit().putString("gamesFolderUri", tree.toString()).apply()
+    updateDiscSelection()
+    isCopying = true
+    updateButtons()
+    Toast.makeText(this, R.string.setup_find_all_searching, Toast.LENGTH_SHORT).show()
+    Thread {
+      val files = listTree(tree)
+      fun valid(file: FoundFile, validator: (FileFingerprint) -> String?) =
+        readFingerprint(file.uri)?.let { validator(it) == null } == true
+      val mcpx = files.firstOrNull {
+        it.ext in mcpxExts && it.size == EXPECTED_MCPX_SIZE_BYTES && valid(it, ::validateSelectedMcpxFile)
+      }
+      val flash = files.firstOrNull {
+        it.ext in flashExts && it.size in VALID_FLASH_SIZE_BYTES && valid(it, ::validateSelectedFlashFile)
+      }
+      val hdd = files.filter { it.ext in hddExts && it.size > 8L * 1024 * 1024 }.maxByOrNull { it.size }
+      val mcpxOut = mcpx?.let { copyUriToAppStorage(it.uri, "mcpx.bin") }
+      val flashOut = flash?.let { copyUriToAppStorage(it.uri, "flash.bin") }
+      val hddOut = when {
+        isFileReady(hddPath) -> hddPath
+        hdd != null -> copyUriToAppStorage(hdd.uri, "hdd.img")
+        else -> downloadBlankHdd()
+      }
+      runOnUiThread {
+        isCopying = false
+        val edit = prefs.edit()
+        if (mcpx != null && mcpxOut != null) {
+          mcpxUri = mcpx.uri
+          mcpxPath = mcpxOut
+          edit.putString("mcpxUri", mcpx.uri.toString()).putString("mcpxPath", mcpxOut)
+        }
+        if (flash != null && flashOut != null) {
+          flashUri = flash.uri
+          flashPath = flashOut
+          edit.putString("flashUri", flash.uri.toString()).putString("flashPath", flashOut)
+        }
+        if (hddOut != null) {
+          hddPath = hddOut
+          edit.putString("hddPath", hddOut)
+        }
+        edit.apply()
+        updateMcpxSelection()
+        updateFlashSelection()
+        updateHddSelection()
+        val steps = listOf("MCPX" to mcpxPath, "BIOS" to flashPath, "hard disk" to hddPath)
+        val missing = if (requireXemuFiles) steps.filter { !isFileReady(it.second) } else emptyList()
+        if (missing.isEmpty() && hasGamesFolderReady()) {
+          finishSetup()
+        } else {
+          if (missing.isNotEmpty()) {
+            Toast.makeText(
+              this,
+              getString(R.string.setup_find_all_missing, missing.joinToString { it.first }),
+              Toast.LENGTH_LONG,
+            ).show()
+          }
+          showStep(if (missing.isEmpty()) pages.size - 1 else steps.indexOf(missing.first()))
+        }
+      }
+    }.start()
+  }
+
+  /** The files of a picked folder, three folders deep. */
+  private fun listTree(tree: Uri): List<FoundFile> {
+    val out = mutableListOf<FoundFile>()
+    val columns = arrayOf(
+      DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+      DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+      DocumentsContract.Document.COLUMN_MIME_TYPE,
+      DocumentsContract.Document.COLUMN_SIZE,
+    )
+    fun walk(docId: String, depth: Int) {
+      val dirs = mutableListOf<String>()
+      val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId)
+      contentResolver.query(children, columns, null, null, null)?.use { c ->
+        while (c.moveToNext()) {
+          val id = c.getString(0) ?: continue
+          if (c.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR) {
+            dirs += id
+          } else {
+            val size = if (c.isNull(3)) -1L else c.getLong(3)
+            out += FoundFile(DocumentsContract.buildDocumentUriUsingTree(tree, id), c.getString(1).orEmpty(), size)
+          }
+        }
+      }
+      if (depth < 3) dirs.forEach { walk(it, depth + 1) }
+    }
+    try {
+      walk(DocumentsContract.getTreeDocumentId(tree), 0)
+    } catch (e: Exception) {
+      DebugLog.e("xemu-android", e) { "Failed to list $tree" }
+    }
+    return out
+  }
+
+  private fun downloadBlankHdd(): String? {
+    val dir = File(getExternalFilesDir(null) ?: filesDir, "x1box")
+    if (!dir.exists() && !dir.mkdirs()) return null
+    val target = File(dir, "hdd.img")
+    val part = File(dir, "hdd.img.part")
+    return try {
+      val connection = URL(BLANK_HDD_URL).openConnection() as HttpURLConnection
+      connection.connectTimeout = 15_000
+      connection.readTimeout = 30_000
+      connection.inputStream.use { raw ->
+        ZipInputStream(raw.buffered()).use { zip ->
+          var entry = zip.nextEntry
+          while (entry != null && (entry.isDirectory || !entry.name.endsWith(".qcow2", ignoreCase = true))) {
+            entry = zip.nextEntry
+          }
+          if (entry == null) return null
+          FileOutputStream(part).use { zip.copyTo(it) }
+        }
+      }
+      if (part.renameTo(target)) target.absolutePath else null
+    } catch (e: IOException) {
+      DebugLog.e("xemu-android", e) { "Blank hard disk download failed" }
+      null
+    } finally {
+      part.delete()
     }
   }
 

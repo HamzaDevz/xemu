@@ -98,6 +98,24 @@
                 android:textColor="@color/xemu_text_muted" />
 
               <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_find_all"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:text="@string/setup_find_all"
+                app:icon="@drawable/ic_xemu_upload_file"
+                app:iconGravity="textStart"
+                app:iconPadding="8dp" />
+
+              <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="@string/setup_find_all_body"
+                android:textAppearance="@style/TextAppearance.Material3.BodySmall"
+                android:textColor="@color/xemu_text_muted" />
+
+              <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_pick_mcpx"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"

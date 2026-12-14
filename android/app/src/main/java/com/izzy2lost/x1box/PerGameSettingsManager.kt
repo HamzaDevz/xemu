@@ -96,7 +96,7 @@ object PerGameSettingsManager {
   ) {
     val overrides = relativePath
       ?.takeIf { path -> path.isNotBlank() }
-      ?.let { path -> loadOverrides(context, path) }
+      ?.let { path -> builtInOverrides(path) + loadOverrides(context, path) }
       .orEmpty()
 
     for (key in overridablePreferenceKeys) {
@@ -116,6 +116,20 @@ object PerGameSettingsManager {
   }
 
   fun runtimeKey(key: String): String = RUNTIME_KEY_PREFIX + key
+
+  /** xemu's public System Link relay, the one the Windows installer of tools/odin3 sets for XIII too. */
+  const val XIII_RELAY = "de-1.lan.xemu.app:9938"
+  private val xiiiName = Regex("""(^|[^a-z])xiii([^a-z]|$)""", RegexOption.IGNORE_CASE)
+
+  /**
+   * Settings a game gets without anyone setting them, under the player's own: XIII plays online with the
+   * family's Windows PCs and Odin 3 through the relay from its first launch, the rest keep the global mode.
+   */
+  private fun builtInOverrides(relativePath: String): Map<String, String> {
+    val name = relativePath.substringAfterLast('/')
+    if (!xiiiName.containsMatchIn(name)) return emptyMap()
+    return mapOf(SystemLink.PREF_MODE to SystemLink.MODE_JOIN, SystemLink.PREF_HOST to XIII_RELAY)
+  }
 
   private fun gameId(relativePath: String): String {
     val normalized = relativePath.trim().lowercase(Locale.ROOT)

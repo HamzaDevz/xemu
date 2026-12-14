@@ -207,3 +207,11 @@ jobs:
             --title "Odin 3 : ${SHA:0:10}" \
             --notes "Built and checked by the odin3 workflow; HamzaDevz/eden puts it in the console's manifest." "$name"
           echo "Released $tag: the console takes it at its next boot once HamzaDevz/eden has checked it." >> "$GITHUB_STEP_SUMMARY"
+          # One link that never changes for the family's Android phones (XIII en ligne): the same APK, same key,
+          # so downloading it again installs over the last one and keeps the games, saves and settings.
+          cp "$name" X1-BOX.apk
+          gh release view x1box-android -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 ||
+            gh release create x1box-android -R "$GITHUB_REPOSITORY" --target "$SHA" --latest=false \
+              --title "X1 BOX pour Android" \
+              --notes "Toujours la dernière version : X1-BOX.apk. La réinstaller par-dessus met à jour sans rien perdre."
+          gh release upload x1box-android -R "$GITHUB_REPOSITORY" --clobber X1-BOX.apk
