@@ -37,8 +37,17 @@ New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 Say 'Téléchargement de xemu (officiel + correctif System Link)'
 $zip = Join-Path $Dir 'xemu.zip'
 Invoke-WebRequest -UseBasicParsing -Uri $XemuZip -OutFile $zip
-Get-Process xemu -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Dir\*" } | Stop-Process -Force
-Expand-Archive -Path $zip -DestinationPath (Join-Path $Dir 'xemu') -Force
+# Mise à jour pendant une partie : xemu tué de force perd ce que XIII n'a pas encore écrit sur le disque
+# (profil, réglages), on attend donc que le joueur ferme le jeu.
+$run = Get-Process xemu -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Dir\*" }
+if ($run) {
+  Say 'XIII est ouvert : ferme-le pour finir la mise à jour (ta partie et ton profil sont gardés)'
+  $run | Wait-Process
+}
+for ($i = 0; ; $i++) {  # xemu.exe peut rester verrouillé un instant après sa fermeture
+  try { Expand-Archive -Path $zip -DestinationPath (Join-Path $Dir 'xemu') -Force -ErrorAction Stop; break }
+  catch { if ($i -ge 20) { Fail "xemu.exe reste occupé : redémarre le PC puis relance l'installation" }; Start-Sleep 1 }
+}
 Remove-Item $zip
 $Exe = Get-ChildItem -Path (Join-Path $Dir 'xemu') -Recurse -Filter xemu.exe | Select-Object -First 1
 if (-not $Exe) { Fail "xemu.exe introuvable dans l'archive de xemu" }
@@ -319,11 +328,13 @@ function Add-SteamShortcut($vdf, $exePath, $opts, $startDir, $icon) {
     }
     $new = $latin.Substring(0, $m.Index) + $seg + $latin.Substring($end)
     if ($new -eq $latin) { return 'déjà là' }
+    if ($script:SteamDry) { return 'à écrire' }
     Copy-Item $vdf "$vdf.avant-xiii" -Force
     [IO.File]::WriteAllBytes($vdf, $L.GetBytes($new))
     return 'mis à jour'
   }
   if ($bytes.Length -lt 2 -or $bytes[-1] -ne 8 -or $bytes[-2] -ne 8) { return 'fichier Steam inattendu, laissé tel quel' }
+  if ($script:SteamDry) { return 'à écrire' }
   $index = ([regex]::Matches($latin, '(?i)\x01appname\x00')).Count
   $appid = (Crc32 $utf8.GetBytes($exeQ + $Name)) -bor 2147483648
   $e = New-Object System.Collections.Generic.List[byte]
@@ -364,20 +375,30 @@ if (-not $env:XIII_NOSTEAM) {
   if ($steamKey -and $steamKey.SteamPath -and (Test-Path ($steamKey.SteamPath + '\userdata'))) {
     $steamDir = $steamKey.SteamPath -replace '/', '\'
     $steamExe = Join-Path $steamDir 'steam.exe'
-    $wasRunning = [bool](Get-Process steam -ErrorAction SilentlyContinue)
-    if ($wasRunning) {
-      Say 'Steam se ferme le temps d''ajouter le jeu (il se rouvre ensuite)'
-      Start-Process $steamExe -ArgumentList '-shutdown'
-      for ($i = 0; $i -lt 60 -and (Get-Process steam -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
-    }
-    if (Get-Process steam -ErrorAction SilentlyContinue) {
-      Write-Host "Steam ne s'est pas fermé : pas de raccourci Steam (le raccourci du Bureau suffit)."
+    # Steam réécrit shortcuts.vdf en se fermant : il faut le fermer pour écrire, mais seulement s'il y a à écrire
+    # (une mise à jour ne change d'ordinaire rien au raccourci).
+    $users = Get-ChildItem (Join-Path $steamDir 'userdata') -Directory | Where-Object { $_.Name -match '^\d+$' -and $_.Name -ne '0' }
+    $script:SteamDry = $true
+    $todo = @($users | Where-Object { (Add-SteamShortcut (Join-Path $_.FullName 'config\shortcuts.vdf') $Ps $PsArgs $XemuDir $Exe.FullName) -eq 'à écrire' })
+    $script:SteamDry = $false
+    if (-not $todo) {
+      Say 'Steam : raccourci déjà à jour'
     } else {
-      foreach ($u in Get-ChildItem (Join-Path $steamDir 'userdata') -Directory | Where-Object { $_.Name -match '^\d+$' -and $_.Name -ne '0' }) {
-        $r = Add-SteamShortcut (Join-Path $u.FullName 'config\shortcuts.vdf') $Ps $PsArgs $XemuDir $Exe.FullName
-        Say "Steam ($($u.Name)) : $r"
+      $wasRunning = [bool](Get-Process steam -ErrorAction SilentlyContinue)
+      if ($wasRunning) {
+        Say 'Steam se ferme le temps d''ajouter le jeu (il se rouvre ensuite)'
+        Start-Process $steamExe -ArgumentList '-shutdown'
+        for ($i = 0; $i -lt 60 -and (Get-Process steam -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
       }
-      if ($wasRunning) { Start-Process $steamExe }
+      if (Get-Process steam -ErrorAction SilentlyContinue) {
+        Write-Host "Steam ne s'est pas fermé : pas de raccourci Steam (le raccourci du Bureau suffit)."
+      } else {
+        foreach ($u in $todo) {
+          $r = Add-SteamShortcut (Join-Path $u.FullName 'config\shortcuts.vdf') $Ps $PsArgs $XemuDir $Exe.FullName
+          Say "Steam ($($u.Name)) : $r"
+        }
+        if ($wasRunning) { Start-Process $steamExe }
+      }
     }
   } else {
     Write-Host 'Steam introuvable : seulement le raccourci du Bureau.'
