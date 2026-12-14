@@ -121,13 +121,15 @@ object PerGameSettingsManager {
   const val XIII_RELAY = "de-1.lan.xemu.app:9938"
   private val xiiiName = Regex("""(^|[^a-z])xiii([^a-z]|$)""", RegexOption.IGNORE_CASE)
 
+  /** A disc of XIII, by its file name. */
+  fun isXiii(path: String): Boolean = xiiiName.containsMatchIn(path.substringAfterLast('/'))
+
   /**
    * Settings a game gets without anyone setting them, under the player's own: XIII plays online with the
    * family's Windows PCs and Odin 3 through the relay from its first launch, the rest keep the global mode.
    */
   private fun builtInOverrides(relativePath: String): Map<String, String> {
-    val name = relativePath.substringAfterLast('/')
-    if (!xiiiName.containsMatchIn(name)) return emptyMap()
+    if (!isXiii(relativePath)) return emptyMap()
     return mapOf(SystemLink.PREF_MODE to SystemLink.MODE_JOIN, SystemLink.PREF_HOST to XIII_RELAY)
   }
 

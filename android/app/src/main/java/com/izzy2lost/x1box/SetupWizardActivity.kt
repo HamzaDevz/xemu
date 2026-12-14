@@ -1,9 +1,13 @@
 package com.izzy2lost.x1box
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.Settings
 import android.text.format.Formatter
 import android.view.View
 import android.widget.TextView
@@ -40,6 +44,8 @@ class SetupWizardActivity : AppCompatActivity() {
 
     /** Change one file from Settings: only this step's page, Done to go back. */
     const val EXTRA_EDIT_STEP = "editStep"
+    /** XIII found by the device search: started by the app icon too (LauncherActivity), there is no games folder. */
+    const val PREF_AUTO_GAME = "autoGamePath"
     const val STEP_MCPX = 0
     const val STEP_FLASH = 1
     const val STEP_HDD = 2
@@ -89,6 +95,7 @@ class SetupWizardActivity : AppCompatActivity() {
   private val mcpxExts = setOf("bin", "rom", "img")
   private val flashExts = setOf("bin", "rom", "img")
   private val hddExts = setOf("qcow2", "img")
+  private val autoGameExts = setOf("iso", "xiso", "cso", "cci", "chd")
 
   private val pickMcpx =
     registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -178,6 +185,11 @@ class SetupWizardActivity : AppCompatActivity() {
   private val pickEverything =
     registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
       if (uri != null) findEverything(uri)
+    }
+
+  private val allFilesAccess =
+    registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+      if (hasAllFilesAccess()) searchDevice()
     }
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -285,6 +297,60 @@ class SetupWizardActivity : AppCompatActivity() {
     }
     val startStep = if (coreReady && !gamesFolderReady) pages.size - 1 else 0
     showStep(startStep)
+    if (savedInstanceState == null && !coreReady && !gamesFolderReady) startAutoSetup()
+  }
+
+  /** Only a build that declares it (odin3) may read the whole storage; the others keep the folder picker. */
+  private fun canAskAllFilesAccess(): Boolean =
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && runCatching {
+      @Suppress("DEPRECATION")
+      packageManager.getPackageInfo(packageName, PackageManager.GET_PERMISSIONS).requestedPermissions
+        ?.contains(android.Manifest.permission.MANAGE_EXTERNAL_STORAGE) == true
+    }.getOrDefault(false)
+
+  private fun hasAllFilesAccess() =
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
+
+  /**
+   * A first launch sets itself up: with the one permission Android asks for, the player's MCPX, BIOS and XIII
+   * are found wherever they were downloaded and XIII starts. Refused or not found, the wizard stays as it is.
+   */
+  private fun startAutoSetup() {
+    if (!canAskAllFilesAccess()) return
+    if (hasAllFilesAccess()) {
+      searchDevice()
+      return
+    }
+    Toast.makeText(this, R.string.setup_all_files_why, Toast.LENGTH_LONG).show()
+    runCatching {
+      allFilesAccess.launch(
+        Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))
+      )
+    }
+  }
+
+  /** Every storage's own folders (Download, Documents, WhatsApp's documents under Android/media), six deep. */
+  private fun searchDevice() {
+    if (isCopying) return
+    val roots = (getExternalFilesDirs(null).mapNotNull { dir -> dir?.absolutePath?.substringBefore("/Android/data/") } +
+      Environment.getExternalStorageDirectory().absolutePath).distinct().map(::File)
+    useFoundFiles(fromDevice = true) {
+      val out = mutableListOf<FoundFile>()
+      fun walk(dir: File, depth: Int) {
+        for (file in dir.listFiles() ?: return) {
+          when {
+            file.name.startsWith(".") -> Unit
+            file.isDirectory -> if (depth < 6 && !(depth == 0 && file.name == "Android")) walk(file, depth + 1)
+            else -> out += FoundFile(Uri.fromFile(file), file.name, file.length())
+          }
+        }
+      }
+      roots.forEach { root ->
+        walk(root, 0)
+        File(root, "Android/media").takeIf { it.isDirectory }?.let { walk(it, 2) }
+      }
+      out
+    }
   }
 
   private fun showStep(step: Int) {
@@ -368,6 +434,17 @@ class SetupWizardActivity : AppCompatActivity() {
       .putBoolean("skip_game_picker", false)
       .apply()
     goToLibrary()
+  }
+
+  /** Through LauncherActivity, as a frontend opens a game: XIII's own settings (the relay) come with it. */
+  private fun startAutoGame(iso: File) {
+    prefs.edit()
+      .putBoolean("setup_complete", true)
+      .putBoolean("skip_game_picker", false)
+      .putString(PREF_AUTO_GAME, iso.absolutePath)
+      .commit()
+    startActivity(Intent(Intent.ACTION_VIEW, Uri.fromFile(iso), this, LauncherActivity::class.java))
+    finish()
   }
 
   private fun goToLibrary() {
@@ -486,11 +563,20 @@ class SetupWizardActivity : AppCompatActivity() {
     gamesFolderUri = tree
     prefs.edit().putString("gamesFolderUri", tree.toString()).apply()
     updateDiscSelection()
+    useFoundFiles(fromDevice = false) { listTree(tree) }
+  }
+
+  /**
+   * Sets up from the files [list] gives. Those of the device search are read through their path: no URI is kept
+   * for them, a hard disk image is never taken from the whole storage (a blank one is downloaded), and the XIII
+   * found starts at once.
+   */
+  private fun useFoundFiles(fromDevice: Boolean, list: () -> List<FoundFile>) {
     isCopying = true
     updateButtons()
     Toast.makeText(this, R.string.setup_find_all_searching, Toast.LENGTH_SHORT).show()
     Thread {
-      val files = listTree(tree)
+      val files = list()
       fun valid(file: FoundFile, validator: (FileFingerprint) -> String?) =
         readFingerprint(file.uri)?.let { validator(it) == null } == true
       val mcpx = files.firstOrNull {
@@ -499,7 +585,10 @@ class SetupWizardActivity : AppCompatActivity() {
       val flash = files.firstOrNull {
         it.ext in flashExts && it.size in VALID_FLASH_SIZE_BYTES && valid(it, ::validateSelectedFlashFile)
       }
-      val hdd = files.filter { it.ext in hddExts && it.size > 8L * 1024 * 1024 }.maxByOrNull { it.size }
+      val hdd = if (fromDevice) null else files.filter { it.ext in hddExts && it.size > 8L * 1024 * 1024 }.maxByOrNull { it.size }
+      val game = if (!fromDevice) null else files.filter {
+        it.ext in autoGameExts && PerGameSettingsManager.isXiii(it.name)
+      }.maxByOrNull { it.size }?.uri?.path?.let(::File)
       val mcpxOut = mcpx?.let { copyUriToAppStorage(it.uri, "mcpx.bin") }
       val flashOut = flash?.let { copyUriToAppStorage(it.uri, "flash.bin") }
       val hddOut = when {
@@ -511,14 +600,20 @@ class SetupWizardActivity : AppCompatActivity() {
         isCopying = false
         val edit = prefs.edit()
         if (mcpx != null && mcpxOut != null) {
-          mcpxUri = mcpx.uri
           mcpxPath = mcpxOut
-          edit.putString("mcpxUri", mcpx.uri.toString()).putString("mcpxPath", mcpxOut)
+          edit.putString("mcpxPath", mcpxOut)
+          if (!fromDevice) {
+            mcpxUri = mcpx.uri
+            edit.putString("mcpxUri", mcpx.uri.toString())
+          }
         }
         if (flash != null && flashOut != null) {
-          flashUri = flash.uri
           flashPath = flashOut
-          edit.putString("flashUri", flash.uri.toString()).putString("flashPath", flashOut)
+          edit.putString("flashPath", flashOut)
+          if (!fromDevice) {
+            flashUri = flash.uri
+            edit.putString("flashUri", flash.uri.toString())
+          }
         }
         if (hddOut != null) {
           hddPath = hddOut
@@ -530,13 +625,18 @@ class SetupWizardActivity : AppCompatActivity() {
         updateHddSelection()
         val steps = listOf("MCPX" to mcpxPath, "BIOS" to flashPath, "hard disk" to hddPath)
         val missing = if (requireXemuFiles) steps.filter { !isFileReady(it.second) } else emptyList()
-        if (missing.isEmpty() && hasGamesFolderReady()) {
+        if (missing.isEmpty() && game != null) {
+          startAutoGame(game)
+        } else if (missing.isEmpty() && hasGamesFolderReady()) {
           finishSetup()
         } else {
           if (missing.isNotEmpty()) {
             Toast.makeText(
               this,
-              getString(R.string.setup_find_all_missing, missing.joinToString { it.first }),
+              getString(
+                if (fromDevice) R.string.setup_auto_missing else R.string.setup_find_all_missing,
+                missing.joinToString { it.first },
+              ),
               Toast.LENGTH_LONG,
             ).show()
           }

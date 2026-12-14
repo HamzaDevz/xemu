@@ -182,6 +182,14 @@ class LauncherActivity : Activity() {
       Toast.makeText(this, R.string.frontend_launch_unresolved, Toast.LENGTH_LONG).show()
     }
 
+    // XIII set up by the wizard's device search, without a games folder: the app icon goes straight into it.
+    val autoGame = prefs.getString(SetupWizardActivity.PREF_AUTO_GAME, null)?.let(::File)
+    if (frontendLaunch == null && setupComplete && !hasGamesFolder && hasXemuFiles && autoGame?.isFile == true) {
+      startActivity(Intent(Intent.ACTION_VIEW, Uri.fromFile(autoGame), this, LauncherActivity::class.java))
+      finish()
+      return
+    }
+
     val needsSetup = !setupComplete || !hasGamesFolder || (needsXemuFiles && !hasXemuFiles)
     val next = if (needsSetup) SetupWizardActivity::class.java else GameLibraryActivity::class.java
 
