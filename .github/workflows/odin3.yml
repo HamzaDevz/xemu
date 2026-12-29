@@ -1,5 +1,5 @@
 # The Odin 3 build of this fork stays up to date with nobody touching it.
-# Every night: upstream master is merged into odin3; the merge must keep every change of ours
+# Started by hand only (the nightly merge runs on the Mac, which tries it on the console first): upstream master is merged into odin3; the merge must keep every change of ours
 # (keep_ours.py of HamzaDevz/eden) and the APK must build. All green: master is set to upstream,
 # odin3 takes the merge and the APK becomes an odin3-* release of this repository, which HamzaDevz/eden
 # (odin3-console workflow, publish.sh --check) takes into the console's manifest: the console installs
@@ -11,8 +11,6 @@ on:
   push:
     branches: [odin3]
     paths-ignore: ["**.md"]
-  schedule:
-    - cron: "30 3 * * *"
   workflow_dispatch:
 
 concurrency:
