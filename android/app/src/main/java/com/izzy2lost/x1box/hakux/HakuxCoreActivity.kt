@@ -1367,7 +1367,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
         if (select) selectDown = true
         if (!comboTriggered && event.repeatCount == 0 && startDown && selectDown) {
           comboTriggered = true
-          quitApp()                     /* odin3: leaves, as xemu's (MainActivity) */
+          autoSaveThen(::quitApp)       /* odin3: leaves, as xemu's (MainActivity) */
           return true
         }
       }
@@ -1395,7 +1395,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     if (fromPad) {
       if (event.keyCode == KeyEvent.KEYCODE_BUTTON_MODE) {
         /* on release, so the release does not reach the frontend */
-        if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) quitApp()
+        if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) autoSaveThen(::quitApp)
         return true
       }
       if (touchLayoutToolbar == null && hotkeys.onKey(event)) {
