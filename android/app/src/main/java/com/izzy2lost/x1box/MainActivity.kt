@@ -56,6 +56,7 @@ class MainActivity : SDLActivity(), InputManager.InputDeviceListener {
     private const val TAG = "MainActivity"
     private const val EXIT_WATCHDOG_MS = 8000L
     private const val AUTO_SAVE_MIN_SESSION_MS = 15_000L
+    private val XEMU_AUTO_SAVE = false
     private const val HOTKEY_EXIT_CONFIRM_MS = 2000L
     /* xemu has no speed control, so no fast forward */
     private val XEMU_HOTKEYS = ControllerHotkeys.Action.entries - ControllerHotkeys.Action.FAST_FORWARD
@@ -1250,7 +1251,9 @@ class MainActivity : SDLActivity(), InputManager.InputDeviceListener {
     if (autoSaveStarted || pendingCloseAction != PendingCloseAction.NONE) return
     val prefs = getSharedPreferences("x1box_prefs", MODE_PRIVATE)
     val disc = AutoSave.xemuDiscKey(prefs.getString("dvdUri", null), prefs.getString("dvdPath", null))
-    if (!AutoSave.isEnabled(this) || disc == null ||
+    // odin3: no auto snapshot with xemu's core. Loading one fails, as pads only join on a button press
+    // (the USB ports do not match), and it would take the whole hard disk back, other games' saves with it
+    if (!XEMU_AUTO_SAVE || !AutoSave.isEnabled(this) || disc == null ||
       SystemClock.uptimeMillis() - sessionStartedAt < AUTO_SAVE_MIN_SESSION_MS) {
       done()
       return

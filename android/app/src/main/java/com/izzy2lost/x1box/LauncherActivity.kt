@@ -168,11 +168,6 @@ class LauncherActivity : Activity() {
         stopEmulatorProcesses()
         val main = Intent(this, MainActivity::class.java)
           .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-        // odin3: straight back to where Select+Start left it, without the library's question
-        val disc = AutoSave.xemuDiscKey(frontendLaunch.dvdUri?.toString(), frontendLaunch.dvdPath)
-        if (disc != null && AutoSave.xemu(this, disc) != null) {
-          main.putExtra(MainActivity.EXTRA_AUTO_LOAD_SNAPSHOT_SLOT, AutoSave.XEMU_SLOT)
-        }
         if (HakuxHddSync.pending(this)) {
           // a hakuX run's saves go back into the image before xemu opens it
           HakuxHddSync.async({ HakuxHddSync.importAfterRun(this) }) {
