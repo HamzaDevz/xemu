@@ -51,6 +51,7 @@ import com.izzy2lost.x1box.OnScreenController
 import com.izzy2lost.x1box.OrientationLocker
 import com.izzy2lost.x1box.PerGameSettingsManager
 import com.izzy2lost.x1box.XboxEepromEditor
+import com.izzy2lost.x1box.AutoSave
 import com.izzy2lost.x1box.R
 import com.izzy2lost.x1box.SystemLink
 import com.izzy2lost.x1box.XbeMetadataReader
@@ -79,6 +80,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
   private var fastForward = false
   /** The game's cheats (by its disc release); null: the disc's XBE couldn't be read. */
   private var cheatStore: HakuxCheatStore? = null
+  private var trainerStore: HakuxTrainerStore? = null
   /** The disc release's key (4D530004.9) and the mods hakuX has for it. */
   private var gameKey: String? = null
   private var gameMods: List<HakuxMod> = emptyList()
@@ -137,6 +139,8 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
       else -> "stretch"
     }
     args += "tz=${TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000}"
+    /* Settings > Audio: HRTF (3D audio), off unless turned on (per game too) */
+    args += "hrtf=" + if (setting("setting_hrtf")?.toBooleanStrictOrNull() == true) "1" else "0"
     /* Settings > EEPROM: the language and the video flags (480p, 720p,
      * 1080i, widescreen / letterbox, PAL 60), into this run's EEPROM. */
     /* odin3: none stored there, xemu's EEPROM's, so both cores boot the same
@@ -162,6 +166,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     vkDriverArg()?.let { args += it }
     keysArg(hdd)?.let { args += it }
     modsArg()?.let { args += it }
+    args += trainerArgs()
     (lanArg() ?: natArg())?.let { args += it }
     return args.toTypedArray()
   }
@@ -241,6 +246,19 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     return keys.arg()
   }
 
+  /**
+   * Playing online with strangers: the internet network (Insignia; System Link off, as
+   * natArg) or System Link through XLink Kai. Frame rate mods, gameplay patches, cheats
+   * and trainers stay off then, as Insignia asks, so matches are fair. Read once, at launch.
+   */
+  private val playingOnline by lazy {
+    when (prefs.getString(SystemLink.PREF_MODE, SystemLink.MODE_OFF)) {
+      SystemLink.MODE_KAI -> true
+      SystemLink.MODE_HOST, SystemLink.MODE_JOIN, SystemLink.MODE_AUTO -> false
+      else -> prefs.getBoolean("setting_network_enable", false)
+    }.also { if (it) Log.i(TAG, "online: FPS mods, gameplay patches, cheats and trainers off") }
+  }
+
   /** "mods=<manifest>" with the game's mods that are on and its cheats (HakuxModRun), when it has any. */
   private fun modsArg(): String? {
     val key = discMeta?.gameKey ?: return null
@@ -248,11 +266,68 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     cheatStore = HakuxCheatStore(this, key)
     gameMods = runCatching { HakuxModCatalog.load(this, key) }.getOrDefault(emptyList())
     val manifest = File(filesDir, "hakux/run-mods.txt")
-    val cheats = runCatching { HakuxModRun.write(this, key, manifest) }
+    val cheats = runCatching { HakuxModRun.write(this, key, manifest, online = playingOnline) }
       .onFailure { Log.e(TAG, "mods: ${it.message}") }
       .getOrNull() ?: return null
     cheats.forEachIndexed { i, c -> cheatIndex[c.name] = i }
     return "mods=${manifest.absolutePath}"
+  }
+
+  /** "xcheat=" for each built-in trainer with an option on for this release (HakuxTrainerStore). */
+  private fun trainerArgs(): List<String> {
+    val key = discMeta?.gameKey ?: return emptyList()
+    val store = HakuxTrainerStore(this, key).also { trainerStore = it }
+    if (playingOnline) return emptyList()
+    return runCatching { store.launchArgs() }
+      .onFailure { Log.e(TAG, "trainers: ${it.message}") }
+      .getOrDefault(emptyList())
+  }
+
+  /** This release's built-in trainer options, with the ones on still listed. */
+  private fun trainerOptions(): List<HakuxTrainerOption> {
+    val meta = discMeta ?: return emptyList()
+    val store = trainerStore ?: return emptyList()
+    return HakuxTrainerStore.optionsFor(this, meta.titleId, meta.buildTime, store.states())
+  }
+
+  /**
+   * The built-in trainers' options, each on or off. A trainer runs before the game's
+   * code, so a change takes the game's next start: Restart starts it again now.
+   */
+  private fun showTrainers() {
+    val store = trainerStore ?: return
+    val options = trainerOptions()
+    if (options.isEmpty()) return
+    val done = holdPause()
+    val before = store.states()
+    var restart = false
+    val dp = resources.displayMetrics.density
+    val pad = (24 * dp).toInt()
+    val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    content.addView(TextView(this).apply {
+      setText(R.string.hakux_trainers_hint)
+      setPadding(pad, (8 * dp).toInt(), pad, (8 * dp).toInt())
+    })
+    val list = checkList(
+      options.map { it.label to it.trainer.name },
+      BooleanArray(options.size) { store.isOn(options[it]) },
+    ) { i, on -> store.set(options[i], on) }
+    content.addView(list, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+    MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(R.string.hakux_trainers)
+      .setView(content)
+      .setPositiveButton(R.string.hakux_mods_restart) { _, _ -> restart = true }
+      .setNegativeButton(R.string.hakux_cheats_close, null)
+      .setOnDismissListener {
+        val changed = store.states() != before
+        when {
+          restart -> restartGame()
+          changed -> Toast.makeText(this, R.string.hakux_trainers_next_start, Toast.LENGTH_LONG).show()
+        }
+        hideSystemBars()
+        done()
+      }
+      .show()
   }
 
   /**
@@ -292,7 +367,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
   private fun gameName(): String =
     discUri?.let { u -> runCatching { androidx.documentfile.provider.DocumentFile.fromSingleUri(this, u)?.name }.getOrNull() ?: u.lastPathSegment }
       ?.substringAfterLast('/')
-      ?.replace(Regex("(\\.xiso)?\\.(iso|chd)$", RegexOption.IGNORE_CASE), "") ?: "Game"
+      ?.replace(Regex("(\\.xiso)?(\\.1)?\\.(iso|chd|cci|cso|zso)$", RegexOption.IGNORE_CASE), "") ?: "Game"
 
   /** The disc, opened in this process: the core reads it by descriptor. */
   private fun openDisc(): String {
@@ -303,7 +378,15 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
       return ""
     }
     return try {
-      "fd:${contentResolver.openFileDescriptor(u, "r")!!.detachFd()}"
+      val first = contentResolver.openFileDescriptor(u, "r")!!.detachFd()
+      /* a split image: the parts after this one, "fd:N+M+..." */
+      val later = ArrayList<Int>()
+      for (part in com.izzy2lost.x1box.DiscParts.laterParts(this, u)) {
+        /* in order: a part that can't be opened ends the list (the core reports a short image) */
+        later.add(runCatching { contentResolver.openFileDescriptor(part, "r")?.detachFd() }.getOrNull() ?: break)
+      }
+      if (later.isNotEmpty()) Log.i(TAG, "split image: ${later.size + 1} parts")
+      (listOf(first) + later).joinToString("+", prefix = "fd:")
     } catch (e: Exception) {
       Log.e(TAG, "can't open $u: ${e.message}")
       "" /* the core reports NC_FATAL_DISC and the dialog goes back */
@@ -703,8 +786,8 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     }
     val layout = item(R.string.in_game_menu_edit_touch_layout, R.drawable.ic_menu_edit) { startTouchLayoutEditor() }
     val mods = item(R.string.hakux_mods, R.drawable.ic_menu_mods) { showMods() }
-    val exit = item(R.string.in_game_menu_exit_to_library, R.drawable.ic_xemu_grid_view) { exitGame() }
-    val quit = item(R.string.in_game_menu_quit_app, R.drawable.ic_menu_power) { quitApp() }
+    val exit = item(R.string.in_game_menu_exit_to_library, R.drawable.ic_xemu_grid_view) { autoSaveThen(::exitGame) }
+    val quit = item(R.string.in_game_menu_quit_app, R.drawable.ic_menu_power) { autoSaveThen(::quitApp) }
 
     val items = buildList {
       add(resume); add(speed); add(touch)
@@ -788,13 +871,30 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     val pad = (24 * dp).toInt()
     val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
     content.addView(TextView(this).apply {
-      setText(R.string.hakux_mods_hint)
+      setText(if (playingOnline) R.string.hakux_online_mods_hint else R.string.hakux_mods_hint)
       setPadding(pad, (8 * dp).toInt(), pad, (8 * dp).toInt())
     })
+    // Magic Patches the core found don't fit this disc's default.xbe: left out, unless one is on
+    val jmpStatus = jmpStatus()
     // 60 fps before 120 fps: by the number a folder starts with (the manifest keeps folder order)
-    val shown = mods.sortedWith(compareBy({ it.id.takeWhile(Char::isDigit).toIntOrNull() ?: Int.MAX_VALUE }, { it.id }))
+    val shown = mods
+      .filter { m -> m.jmp == null || jmpStatus[m.id]?.first != false || m.id in before }
+      .sortedWith(compareBy({ it.id.takeWhile(Char::isDigit).toIntOrNull() ?: Int.MAX_VALUE }, { it.id }))
+    if (shown.isEmpty()) {
+      Toast.makeText(this, R.string.hakux_mods_none, Toast.LENGTH_SHORT).show()
+      done()
+      return
+    }
     val list = checkList(
-      shown.map { it.name to it.description },
+      shown.map { m ->
+        val why = jmpStatus[m.id]?.takeIf { !it.first }?.second
+        m.name to when {
+          why != null -> getString(R.string.hakux_jmp_unfit, why)
+          playingOnline && !m.allowedOnline ->
+            getString(R.string.hakux_online_mod_blocked) + if (m.description.isNotEmpty()) " · ${m.description}" else ""
+          else -> m.description
+        }
+      },
       BooleanArray(shown.size) { shown[it].id in before },
     ) { i, on -> choices.set(shown[i].id, on) }
     content.addView(list, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -814,6 +914,13 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
       }
       .show()
   }
+
+  /** The core's word on each Magic Patch of the run (nativeJmpStatus): id -> (fits, why not). */
+  private fun jmpStatus(): Map<String, Pair<Boolean, String>> =
+    runCatching { nativeJmpStatus() }.getOrDefault("").lines().mapNotNull { line ->
+      val f = line.split('\t')
+      if (f.size < 2) null else f[0] to Pair(f[1] == "1", f.getOrElse(2) { "" })
+    }.toMap()
 
   /**
    * A list of switches for the mods and cheats dialogs: each row a name, what it does
@@ -890,6 +997,10 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
    */
   private fun showCheats() {
     val store = cheatStore ?: return
+    if (playingOnline) {
+      Toast.makeText(this, R.string.hakux_online_cheats_blocked, Toast.LENGTH_LONG).show()
+      return
+    }
     val done = holdPause()
     val cheats = store.load()
     val on = store.enabled()
@@ -902,6 +1013,20 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
       setPadding(pad, (8 * dp).toInt(), pad, (8 * dp).toInt())
     })
     lateinit var dialog: androidx.appcompat.app.AlertDialog
+    val trainers = trainerOptions().size
+    if (trainers > 0) {
+      content.addView(com.google.android.material.button.MaterialButton(
+        this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle,
+      ).apply {
+        text = getString(R.string.hakux_trainers_open, trainers)
+        setOnClickListener {
+          next = { showTrainers() }
+          dialog.dismiss()
+        }
+      }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+        setMargins(pad, 0, pad, (8 * dp).toInt())
+      })
+    }
     if (cheats.isNotEmpty()) {
       val list = checkList(
         cheats.map { it.name to it.note },
@@ -930,6 +1055,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
 
   /** A cheat on or off in the core (added to it first if it hasn't it) and so kept for the game. */
   private fun setCheat(cheat: HakuxCheat, on: Boolean) {
+    if (on && playingOnline) return
     val index = cheatIndex[cheat.name] ?: addCheatToCore(cheat, on) ?: return
     nativeSetCheat(index, on)
     cheatStore?.setEnabled(cheat.name, on)
@@ -1222,7 +1348,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
         /* twice within the window, so a stray press doesn't end the game */
         val now = android.os.SystemClock.uptimeMillis()
         if (now - exitHotkeyArmedAt <= HOTKEY_EXIT_CONFIRM_MS) {
-          exitGame()
+          autoSaveThen(::exitGame)
         } else {
           exitHotkeyArmedAt = now
           Toast.makeText(this, R.string.hotkey_exit_confirm, Toast.LENGTH_SHORT).show()
@@ -1304,6 +1430,25 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     )
     finish()
     android.os.Process.killProcess(android.os.Process.myPid())
+  }
+
+  private val sessionStartedAt = android.os.SystemClock.uptimeMillis()
+  private var autoSaveStarted = false
+
+  /**
+   * Auto-save on exit (AutoSave): the game's slot 0 first, then [leave]. Skipped for the
+   * dashboard, titles without savestates, and a session too short to have reached anything.
+   */
+  private fun autoSaveThen(leave: () -> Unit) {
+    if (autoSaveStarted) return
+    val hasGame = chihiroDir != null || discUri != null
+    if (!AutoSave.isEnabled(this) || !hasGame || !nativeStatesAvailable() ||
+      android.os.SystemClock.uptimeMillis() - sessionStartedAt < AUTO_SAVE_MIN_SESSION_MS) {
+      leave()
+      return
+    }
+    autoSaveStarted = true
+    saveStates.autoSave(leave)
   }
 
   /** Out of the app: the game's process ends (its saves go back to the disk the next time the library opens). */
@@ -1468,6 +1613,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     /** Fast-forward's speed: the game's time at this many times real time. */
     private const val FAST_FORWARD_SPEED = 2
     private const val HOTKEY_EXIT_CONFIRM_MS = 2000L
+    private const val AUTO_SAVE_MIN_SESSION_MS = 15_000L
 
     private const val REQUEST_IMPORT_CHEATS = 0x4843
     private const val LAN_EVENT_POLL_MS = 1000L
@@ -1514,6 +1660,7 @@ class HakuxCoreActivity : SDLActivity(), InputManager.InputDeviceListener {
     @JvmStatic external fun nativeSetPads(mask: Int)
     /** A cheat of the core's (its number there) on or off, from the next vblank. */
     @JvmStatic external fun nativeSetCheat(index: Int, on: Boolean)
+    @JvmStatic external fun nativeJmpStatus(): String
     /** A cheat added to the running game, or only checked (dry): "<its number>" or "!<why not>". */
     @JvmStatic external fun nativeAddCheat(name: String, code: String, on: Boolean, once: Boolean, dry: Boolean): String
     /** Saves the running game to path (not on the UI thread): null, or why it couldn't. */

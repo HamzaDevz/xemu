@@ -1,5 +1,8 @@
 package com.izzy2lost.x1box
 
+import com.izzy2lost.x1box.cloud.CloudSaveJob
+import com.izzy2lost.x1box.cloud.CloudSaves
+
 import android.content.res.Configuration
 import android.content.Intent
 import android.graphics.Bitmap
@@ -12,7 +15,19 @@ import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.KeyEvent
 import android.view.LayoutInflater
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.PopupMenu
+import androidx.core.widget.NestedScrollView
+import coil.imageLoader
+import org.json.JSONObject
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
@@ -80,6 +95,7 @@ class GameLibraryActivity : AppCompatActivity() {
     private const val XDVDFS_XGD2_OFFSET = 265_879_552L
     private const val XDVDFS_XGD3_OFFSET = 34_078_720L
     private val XDVDFS_VOLUME_MAGIC = "MICROSOFT*XBOX*MEDIA".toByteArray(Charsets.US_ASCII)
+    private const val COVER_TREE_URL = "https://api.github.com/repos/izzy2lost/X1_Covers/git/trees/main"
     private val XDVDFS_IMAGE_OFFSETS =
       longArrayOf(0L, XDVDFS_XGD1_OFFSET, XDVDFS_XGD2_OFFSET, XDVDFS_XGD3_OFFSET)
   }
@@ -91,6 +107,10 @@ class GameLibraryActivity : AppCompatActivity() {
     UNKNOWN_ISO,
     /* A MAME CHD: both cores read the image inside (x1box_chd.c) */
     CHD,
+    /* CCI, CSO or ZSO: both cores read the image inside (x1box_disc.c) */
+    COMPRESSED,
+    /* name.1.iso, name.2.iso ...: listed once, never offered for conversion */
+    SPLIT,
   }
 
   private enum class LibraryViewMode {
@@ -101,8 +121,8 @@ class GameLibraryActivity : AppCompatActivity() {
 
   private enum class GameContextAction {
     PER_GAME_SETTINGS,
-    SET_CUSTOM_COVER,
-    REMOVE_CUSTOM_COVER,
+    CHANGE_COVER,
+    COMPRESS_CHD,
     DELETE_GAME,
   }
 
@@ -115,6 +135,8 @@ class GameLibraryActivity : AppCompatActivity() {
     /* From the image's default.xbe: the certificate's name and the title image. */
     val xbeTitle: String? = null,
     val xbeIcon: File? = null,
+    /* the certificate's title id (cloud saves, CloudSaves), 0 when unknown */
+    val titleId: Long = 0,
   )
 
   private data class CoverEntry(
@@ -134,7 +156,7 @@ class GameLibraryActivity : AppCompatActivity() {
   private val prefs by lazy { getSharedPreferences("x1box_prefs", MODE_PRIVATE) }
   // "bin" is the Sega Chihiro netboot image: unpacked on first launch and
   // started as a Chihiro (launchGame).
-  private val gameExts = setOf("iso", "xiso", "cso", "cci", "bin", "chd")
+  private val gameExts = setOf("iso", "xiso", "cso", "cci", "zso", "bin", "chd")
   private val titleStopWords = setOf("the", "a", "an", "and", "of", "for", "in", "on", "to")
   private val coverRepoBaseUrl = "https://raw.githubusercontent.com/izzy2lost/X1_Covers/main/"
   private val boxArtCache = ConcurrentHashMap<String, String>()
@@ -213,6 +235,22 @@ class GameLibraryActivity : AppCompatActivity() {
   private var carouselCenteredUri: String? = null
   private var boxArtLookupEnabled = true
   @Volatile private var isConvertingIso = false
+
+  /* Search (#92): the games shown are the ones matching every word typed. */
+  private lateinit var searchRow: View
+  private lateinit var searchField: EditText
+  private lateinit var searchCount: TextView
+  private var searchQuery = ""
+  private val searchHandler = Handler(Looper.getMainLooper())
+  private val applySearch = Runnable { renderGames() }
+
+  /* LibraryUi's options as this screen last laid itself out. */
+  private var compactLayout = false
+  private var showCoverTitles = true
+  private var uiTheme = LibraryUi.THEME_DEFAULT
+  private lateinit var libraryScroll: NestedScrollView
+  /* The cover file names in the index, for Choose box art. */
+  private val coverFileNames = ArrayList<String>()
 
   private val pickGamesFolder =
     registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -319,6 +357,10 @@ class GameLibraryActivity : AppCompatActivity() {
     btnViewGrid = findViewById(R.id.btn_view_grid)
     btnViewCarousel = findViewById(R.id.btn_view_carousel)
     gamesCarousel = findViewById(R.id.library_games_carousel)
+    libraryScroll = findViewById(R.id.library_scroll)
+    searchRow = findViewById(R.id.library_search_row)
+    searchField = findViewById(R.id.library_search_field)
+    searchCount = findViewById(R.id.library_search_count)
     btnViewList.isCheckable = true
     btnViewGrid.isCheckable = true
     btnViewCarousel.isCheckable = true
@@ -347,7 +389,7 @@ class GameLibraryActivity : AppCompatActivity() {
     findViewById<View>(R.id.btn_library_saves).setOnClickListener {
       startActivity(Intent(this, SaveManagerActivity::class.java))
     }
-    findViewById<View>(R.id.btn_library_refresh).setOnClickListener { refreshLibrary() }
+    findViewById<View>(R.id.btn_library_refresh).setOnClickListener { showRefreshMenu(it) }
     findViewById<SwipeRefreshLayout>(R.id.library_refresh).setOnRefreshListener { refreshLibrary() }
     btnSnapshots.setOnClickListener {
       showSnapshotStartupPicker()
@@ -361,6 +403,11 @@ class GameLibraryActivity : AppCompatActivity() {
     btnViewList.setOnClickListener { setDisplayMode(LibraryViewMode.LIST) }
     btnViewGrid.setOnClickListener { setDisplayMode(LibraryViewMode.GRID) }
     btnViewCarousel.setOnClickListener { setDisplayMode(LibraryViewMode.CAROUSEL) }
+    setupSearch()
+    setupCompactHeader()
+    applyLibraryLayout()
+    LibraryUi.applyTheme(this)
+    uiTheme = LibraryUi.theme(this)
     updateConvertButtonState()
 
     if (!isFolderReady(gamesFolderUri)) {
@@ -378,11 +425,413 @@ class GameLibraryActivity : AppCompatActivity() {
       // back from a hakuX run: its saves into the image (the save manager's, xemu's)
       HakuxHddSync.async({ HakuxHddSync.importAfterRun(this) }) {}
     }
+    // back from a game: its saves to the cloud once it has exited (CloudSaveJob waits)
+    CloudSaveJob.schedule(this)
     OrientationLocker(this).enable()
+    // the theme, layout or cover names changed in Settings (Library)
+    if (::libraryScroll.isInitialized) {
+      if (LibraryUi.theme(this) != uiTheme) {
+        recreate()
+        return
+      }
+      if (LibraryUi.isCompact(this) != compactLayout || LibraryUi.showTitles(this) != showCoverTitles) {
+        applyLibraryLayout()
+        renderGames()
+      }
+    }
     // the games folder changed in Settings (its Files section)
     if (prefs.getString("gamesFolderUri", null) != gamesFolderUri?.toString()) {
       refreshLibrary()
     }
+  }
+
+  // ---------------------------------------------------------------- search
+
+  private fun setupSearch() {
+    findViewById<View>(R.id.btn_library_search).setOnClickListener { toggleSearch() }
+    findViewById<View>(R.id.btn_library_search_close).setOnClickListener { closeSearch() }
+    searchField.addTextChangedListener(object : TextWatcher {
+      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+      override fun afterTextChanged(s: Editable?) {
+        val query = s?.toString().orEmpty()
+        if (query == searchQuery) return
+        searchQuery = query
+        /* Every cover is laid out again: wait for a pause in the typing. */
+        searchHandler.removeCallbacks(applySearch)
+        searchHandler.postDelayed(applySearch, 180L)
+      }
+    })
+    searchField.setOnEditorActionListener { _, actionId, event ->
+      val enter = actionId == EditorInfo.IME_ACTION_SEARCH ||
+        actionId == EditorInfo.IME_ACTION_DONE ||
+        (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+      if (!enter) return@setOnEditorActionListener false
+      renderGames()
+      hideKeyboard()
+      /* after the games just laid out are on screen */
+      libraryScroll.post { libraryScroll.post { focusFirstGame() } }
+      true
+    }
+  }
+
+  private fun toggleSearch() {
+    if (searchRow.visibility == View.VISIBLE) closeSearch() else openSearch()
+  }
+
+  private fun openSearch() {
+    searchRow.visibility = View.VISIBLE
+    searchField.requestFocus()
+    searchField.setSelection(searchField.text.length)
+    libraryScroll.smoothScrollTo(0, 0)
+    searchField.post {
+      getSystemService(InputMethodManager::class.java)
+        ?.showSoftInput(searchField, InputMethodManager.SHOW_IMPLICIT)
+    }
+  }
+
+  private fun closeSearch() {
+    hideKeyboard()
+    searchRow.visibility = View.GONE
+    val wasFiltering = searchQuery.isNotBlank()
+    searchQuery = ""
+    searchField.setText("")
+    if (wasFiltering) renderGames()
+  }
+
+  private fun hideKeyboard() {
+    getSystemService(InputMethodManager::class.java)
+      ?.hideSoftInputFromWindow(searchField.windowToken, 0)
+    searchField.clearFocus()
+  }
+
+  private fun focusFirstGame() {
+    val first: View? = when (viewMode) {
+      LibraryViewMode.LIST -> gamesListContainer.getChildAt(0)
+      LibraryViewMode.GRID -> (gamesGridContainer.getChildAt(0) as? ViewGroup)?.getChildAt(0)
+      LibraryViewMode.CAROUSEL -> carouselSnapHelper.findSnapView(carouselLayoutManager)
+    }
+    first?.requestFocus()
+  }
+
+  /*
+   * Every word typed must appear in the game's name, its executable's name or
+   * its file name; case, spaces and punctuation don't count, so "spongebob",
+   * "Sponge Bob" and "sponge-bob" all find it.
+   */
+  private fun filterGames(games: List<GameEntry>, query: String): List<GameEntry> {
+    val words = query.trim().split(Regex("\\s+"))
+      .map { collapseCoverKey(it) }
+      .filter { it.isNotEmpty() }
+    if (words.isEmpty()) return games
+    return games.filter { game ->
+      val haystack = collapseCoverKey(
+        game.title + " " + (game.xbeTitle ?: "") + " " + game.relativePath.substringAfterLast('/')
+      )
+      words.all { haystack.contains(it) }
+    }
+  }
+
+  /*
+   * A controller's Start opens search on the library (Start again, or B,
+   * closes it); the keyboard's search key too.
+   */
+  override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    val code = event.keyCode
+    if ((code == KeyEvent.KEYCODE_BUTTON_START || code == KeyEvent.KEYCODE_SEARCH) &&
+      ::searchRow.isInitialized
+    ) {
+      if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) toggleSearch()
+      return true
+    }
+    return super.dispatchKeyEvent(event)
+  }
+
+  // ---------------------------------------------------------------- layout
+
+  /* The compact bar's buttons do what the full header's do. */
+  private fun setupCompactHeader() {
+    fun mirror(compactId: Int, action: (View) -> Unit) {
+      findViewById<View>(compactId).setOnClickListener(action)
+    }
+    mirror(R.id.btn_compact_dashboard) { btnBootDashboard.performClick() }
+    mirror(R.id.btn_compact_snapshots) { btnSnapshots.performClick() }
+    mirror(R.id.btn_compact_search) { toggleSearch() }
+    mirror(R.id.btn_compact_refresh) { showRefreshMenu(it) }
+    mirror(R.id.btn_compact_saves) { findViewById<View>(R.id.btn_library_saves).performClick() }
+    mirror(R.id.btn_compact_settings) { btnSettings.performClick() }
+    mirror(R.id.btn_compact_about) { showAboutDialog() }
+    mirror(R.id.btn_compact_view) {
+      setDisplayMode(
+        when (viewMode) {
+          LibraryViewMode.LIST -> LibraryViewMode.GRID
+          LibraryViewMode.GRID -> LibraryViewMode.CAROUSEL
+          LibraryViewMode.CAROUSEL -> LibraryViewMode.LIST
+        }
+      )
+    }
+  }
+
+  /*
+   * Compact (LibraryUi.isCompact) swaps the three header rows for one bar and
+   * trims the card's padding, so a carousel cover fits a short screen (#88).
+   */
+  private fun applyLibraryLayout() {
+    compactLayout = LibraryUi.isCompact(this)
+    showCoverTitles = LibraryUi.showTitles(this)
+    val full = if (compactLayout) View.GONE else View.VISIBLE
+    findViewById<View>(R.id.library_header_compact).visibility =
+      if (compactLayout) View.VISIBLE else View.GONE
+    findViewById<View>(R.id.library_header_title_row).visibility = full
+    findViewById<View>(R.id.library_header_actions_row).visibility = full
+    findViewById<View>(R.id.library_header_hint_row).visibility = full
+    /* No room for the name beside eight buttons on a narrow screen. */
+    findViewById<View>(R.id.library_compact_title).visibility =
+      if (resources.configuration.screenWidthDp >= 520) View.VISIBLE else View.GONE
+
+    val pad = dp(if (compactLayout) 12 else 24)
+    val content = findViewById<View>(R.id.library_card_content)
+    content.setPadding(pad, pad, pad, pad)
+    (gamesCarousel.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+      lp.marginStart = -pad
+      lp.marginEnd = -pad
+      gamesCarousel.layoutParams = lp
+    }
+    (findViewById<View>(R.id.library_loading_row).layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+      lp.topMargin = dp(if (compactLayout) 4 else 20)
+      findViewById<View>(R.id.library_loading_row).layoutParams = lp
+    }
+    syncCompactViewButton()
+  }
+
+  private fun syncCompactViewButton() {
+    findViewById<ImageButton>(R.id.btn_compact_view)?.setImageResource(
+      when (viewMode) {
+        LibraryViewMode.LIST -> R.drawable.ic_xemu_view_list
+        LibraryViewMode.GRID -> R.drawable.ic_xemu_grid_view
+        LibraryViewMode.CAROUSEL -> R.drawable.ic_xemu_view_carousel
+      }
+    )
+  }
+
+  // ---------------------------------------------------------------- covers
+
+  private fun showRefreshMenu(anchor: View) {
+    PopupMenu(this, anchor).apply {
+      menu.add(0, 1, 0, R.string.library_refresh)
+      menu.add(0, 2, 1, R.string.library_covers_redownload)
+      setOnMenuItemClickListener { item ->
+        when (item.itemId) {
+          1 -> refreshLibrary()
+          2 -> confirmRedownloadCovers()
+        }
+        true
+      }
+    }.show()
+  }
+
+  private fun fetchedCoverListFile(): File = File(filesDir, "X1_Covers.txt")
+
+  private fun confirmRedownloadCovers() {
+    MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(R.string.library_covers_redownload_title)
+      .setMessage(R.string.library_covers_redownload_message)
+      .setPositiveButton(R.string.library_covers_redownload_action) { _, _ -> redownloadCovers() }
+      .setNegativeButton(android.R.string.cancel, null)
+      .show()
+  }
+
+  /*
+   * Covers missing or wrong (#87): the list of covers is fetched again from
+   * the covers repository, which gains covers after the app ships, then every
+   * downloaded cover is dropped so each game is matched and fetched afresh.
+   */
+  private fun redownloadCovers() {
+    Toast.makeText(this, R.string.library_covers_redownload_started, Toast.LENGTH_SHORT).show()
+    Thread {
+      val listed = fetchCoverList()
+      runOnUiThread {
+        if (isFinishing || isDestroyed) return@runOnUiThread
+        if (!listed) {
+          Toast.makeText(this, R.string.library_covers_list_failed, Toast.LENGTH_LONG).show()
+        }
+        persistedCoversDir().deleteRecursively()
+        imageLoader.memoryCache?.clear()
+        imageLoader.diskCache?.clear()
+        synchronized(coverIndexLock) {
+          coverIndexLoaded = false
+          coverIndex.clear()
+          coverCollapsedIndex.clear()
+          coverMainTitleIndex.clear()
+          coverEntries.clear()
+          chihiroCoverIndex.clear()
+        }
+        boxArtCache.clear()
+        boxArtMisses.clear()
+        renderGames()
+      }
+    }.start()
+  }
+
+  /* The repository's cover file names into fetchedCoverListFile; false when that failed. */
+  private fun fetchCoverList(): Boolean {
+    var connection: HttpURLConnection? = null
+    return try {
+      connection = URL(COVER_TREE_URL).openConnection() as HttpURLConnection
+      connection.connectTimeout = 8000
+      connection.readTimeout = 15000
+      connection.setRequestProperty("Accept", "application/vnd.github+json")
+      if (connection.responseCode != HttpURLConnection.HTTP_OK) return false
+      val body = connection.inputStream.bufferedReader().use { it.readText() }
+      val tree = JSONObject(body).getJSONArray("tree")
+      val names = ArrayList<String>(tree.length())
+      for (i in 0 until tree.length()) {
+        val entry = tree.getJSONObject(i)
+        val path = entry.optString("path")
+        if (entry.optString("type") == "blob" && !path.contains('/') &&
+          path.endsWith(".png", ignoreCase = true)
+        ) {
+          names.add(path)
+        }
+      }
+      if (names.size < 100) return false
+      val target = fetchedCoverListFile()
+      val temp = File(filesDir, "X1_Covers.txt.tmp")
+      temp.writeText(names.joinToString("\n", postfix = "\n"))
+      temp.renameTo(target)
+    } catch (_: Exception) {
+      false
+    } finally {
+      connection?.disconnect()
+    }
+  }
+
+  /*
+   * One entry for a game's cover: a cover from the covers repository by
+   * name, an image from the device, or back to the automatic one.
+   */
+  private fun showCoverOptions(game: GameEntry) {
+    val hasCustomCover = getCustomCoverFile(game).exists()
+    val labels = buildList {
+      add(getString(R.string.library_choose_box_art))
+      add(getString(R.string.library_custom_cover_set_option))
+      if (hasCustomCover) add(getString(R.string.library_custom_cover_remove_option))
+    }
+    MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(R.string.library_change_cover)
+      .setItems(labels.toTypedArray()) { _, which ->
+        when (which) {
+          0 -> showBoxArtPicker(game)
+          1 -> {
+            pendingCustomCoverGame = game
+            pickCustomCover.launch("image/*")
+          }
+          2 -> removeCustomCover(game)
+        }
+      }
+      .setNegativeButton(android.R.string.cancel, null)
+      .show()
+  }
+
+  /* Picks one of the repository's covers for [game] by name, saved as its custom cover. */
+  private fun showBoxArtPicker(game: GameEntry) {
+    Thread {
+      ensureCoverIndexLoaded()
+      val names = synchronized(coverIndexLock) { coverFileNames.toList() }
+        .distinct()
+        .sortedBy { it.lowercase(Locale.ROOT) }
+      runOnUiThread {
+        if (isFinishing || isDestroyed || names.isEmpty()) return@runOnUiThread
+        showBoxArtPickerDialog(game, names)
+      }
+    }.start()
+  }
+
+  private fun showBoxArtPickerDialog(game: GameEntry, names: List<String>) {
+    val shown = ArrayList<String>()
+    val labels = ArrayList<String>()
+    val field = EditText(this).apply {
+      hint = getString(R.string.library_choose_box_art_hint)
+      maxLines = 1
+      inputType = android.text.InputType.TYPE_CLASS_TEXT
+      imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
+    }
+    val list = ListView(this)
+    val adapter = android.widget.ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, labels)
+    list.adapter = adapter
+    fun filter(query: String) {
+      val words = query.trim().split(Regex("\\s+")).map { collapseCoverKey(it) }.filter { it.isNotEmpty() }
+      shown.clear()
+      names.filterTo(shown) { name ->
+        val key = collapseCoverKey(name.removeSuffix(".png"))
+        words.all { key.contains(it) }
+      }
+      labels.clear()
+      shown.mapTo(labels) { it.removeSuffix(".png") }
+      adapter.notifyDataSetChanged()
+    }
+    /* Start on the words of the game's own name that a cover could share. */
+    val seed = normalizeLookupTitle(game.title).split(' ')
+      .firstOrNull { collapseCoverKey(it).length >= 4 && collapseCoverKey(it) !in setOf("nickelodeon", "disney", "disneys") }
+      .orEmpty()
+    field.setText(seed)
+    filter(seed)
+    field.addTextChangedListener(object : TextWatcher {
+      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+      override fun afterTextChanged(s: Editable?) = filter(s?.toString().orEmpty())
+    })
+    val box = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding(dp(20), dp(8), dp(20), 0)
+      addView(field, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+      addView(list, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(320)))
+    }
+    lateinit var dialog: androidx.appcompat.app.AlertDialog
+    list.setOnItemClickListener { _, _, position, _ ->
+      val name = shown.getOrNull(position) ?: return@setOnItemClickListener
+      dialog.dismiss()
+      saveRepositoryCover(game, name)
+    }
+    dialog = MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(R.string.library_choose_box_art)
+      .setView(box)
+      .setNegativeButton(android.R.string.cancel, null)
+      .show()
+  }
+
+  private fun saveRepositoryCover(game: GameEntry, fileName: String) {
+    val url = coverRepoBaseUrl + URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
+    Thread {
+      val ok = try {
+        val dir = customCoversDir()
+        if (!dir.exists()) dir.mkdirs()
+        val target = getCustomCoverFile(game)
+        val temp = File(dir, target.name + ".tmp")
+        val connection = URL(url).openConnection() as HttpURLConnection
+        connection.connectTimeout = 8000
+        connection.readTimeout = 15000
+        try {
+          if (connection.responseCode != HttpURLConnection.HTTP_OK) throw IOException("HTTP " + connection.responseCode)
+          connection.inputStream.use { input -> FileOutputStream(temp).use { input.copyTo(it) } }
+        } finally {
+          connection.disconnect()
+        }
+        temp.length() > 0L && temp.renameTo(target)
+      } catch (_: Exception) {
+        false
+      }
+      runOnUiThread {
+        if (isFinishing || isDestroyed) return@runOnUiThread
+        if (ok) {
+          boxArtCache.remove(normalizeCoverKey(game.title))
+          renderGames()
+          Toast.makeText(this, R.string.library_custom_cover_set, Toast.LENGTH_SHORT).show()
+        } else {
+          Toast.makeText(this, R.string.library_choose_box_art_failed, Toast.LENGTH_SHORT).show()
+        }
+      }
+    }.start()
   }
 
   /** The games folder read again: games added or removed, a folder changed in Settings. */
@@ -407,6 +856,10 @@ class GameLibraryActivity : AppCompatActivity() {
       this,
       object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() {
+          if (::searchRow.isInitialized && searchRow.visibility == View.VISIBLE) {
+            closeSearch()
+            return
+          }
           if (!isTaskRoot) {
             isEnabled = false
             onBackPressedDispatcher.onBackPressed()
@@ -892,6 +1345,8 @@ class GameLibraryActivity : AppCompatActivity() {
     Thread {
       loadDiscFormatCacheIfNeeded()
       val games = scanFolderForGames(readyFolderUri)
+      // which disc each title is, so its hakuX states can come down from the cloud
+      com.izzy2lost.x1box.cloud.CloudStates.rememberGames(this, games.map { it.titleId to it.uri.toString() })
       runOnUiThread {
         if (generation != scanGeneration) {
           return@runOnUiThread
@@ -926,6 +1381,7 @@ class GameLibraryActivity : AppCompatActivity() {
       .putBoolean("library_cover_grid", viewMode == LibraryViewMode.GRID)
       .apply()
     syncDisplayModeUi()
+    syncCompactViewButton()
     renderGames()
   }
 
@@ -941,14 +1397,26 @@ class GameLibraryActivity : AppCompatActivity() {
   }
 
   private fun renderGames() {
-    val games = currentGames
+    searchHandler.removeCallbacks(applySearch)
+    val games = filterGames(currentGames, searchQuery)
     syncDisplayModeUi()
-    updateConvertButtonState(games)
+    updateConvertButtonState(currentGames)
     gamesListContainer.removeAllViews()
     gamesGridContainer.removeAllViews()
     if (viewMode != LibraryViewMode.CAROUSEL || games.isEmpty()) {
       carouselAdapter = null
       gamesCarousel.adapter = null
+    }
+    val searching = searchQuery.isNotBlank()
+    searchCount.text = if (searching) {
+      getString(R.string.library_search_count, games.size, currentGames.size)
+    } else {
+      ""
+    }
+    emptyText.text = if (searching && currentGames.isNotEmpty()) {
+      getString(R.string.library_search_no_match, searchQuery.trim())
+    } else {
+      getString(R.string.library_empty_games)
     }
     emptyText.visibility = if (games.isEmpty()) View.VISIBLE else View.GONE
     if (games.isEmpty()) {
@@ -986,6 +1454,8 @@ class GameLibraryActivity : AppCompatActivity() {
 
       item.setOnClickListener { launchGame(game) }
       item.setOnLongClickListener { showGameContextMenu(game); true }
+      item.setOnFocusChangeListener { view, hasFocus -> if (hasFocus) scrollIntoView(view) }
+      LibraryUi.applyTheme(item)
       bindCoverArt(coverImage, game)
       gamesListContainer.addView(item)
     }
@@ -1028,6 +1498,7 @@ class GameLibraryActivity : AppCompatActivity() {
       val coverImage = item.findViewById<ImageView>(R.id.game_cover_image)
 
       nameText.text = game.title
+      nameText.visibility = if (showCoverTitles) View.VISIBLE else View.GONE
       bindConvertibleWarning(convertWarningText, game)
       item.setOnClickListener { launchGame(game) }
       item.setOnLongClickListener { showGameContextMenu(game); true }
@@ -1045,6 +1516,7 @@ class GameLibraryActivity : AppCompatActivity() {
           .setDuration(COVER_FOCUS_ANIM_MS)
           .start()
         view.z = if (hasFocus) dp(8).toFloat() else 0f
+        if (hasFocus) scrollIntoView(view)
       }
       bindCoverArt(coverImage, game)
     }
@@ -1103,10 +1575,14 @@ class GameLibraryActivity : AppCompatActivity() {
       val holder = CarouselHolder(view)
       /* Two lines always, so the row height does not jump while scrolling. */
       holder.nameText.minLines = 2
+      holder.nameText.visibility = if (showCoverTitles) View.VISIBLE else View.GONE
       /* Keep the side tilt from stretching the near edge too much. */
       view.cameraDistance = 4000f * resources.displayMetrics.density
       view.setOnFocusChangeListener { focused, hasFocus ->
-        if (hasFocus) centerCarouselChild(focused, smooth = true)
+        if (hasFocus) {
+          centerCarouselChild(focused, smooth = true)
+          scrollIntoView(gamesCarousel)
+        }
       }
       return holder
     }
@@ -1183,8 +1659,9 @@ class GameLibraryActivity : AppCompatActivity() {
         override fun onChildViewDetachedFromWindow(view: View) {}
       }
     )
-    gamesCarousel.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
-      if (right - left != oldRight - oldLeft && right > left) {
+    /* Its width, or the room above it (search shown, header changed), changed the cover size. */
+    gamesCarousel.addOnLayoutChangeListener { _, left, top, right, _, oldLeft, oldTop, oldRight, _ ->
+      if ((right - left != oldRight - oldLeft || top != oldTop) && right > left) {
         gamesCarousel.post { sizeCarouselItems() }
       }
     }
@@ -1205,31 +1682,80 @@ class GameLibraryActivity : AppCompatActivity() {
   }
 
   /*
-   * Sized off the screen, not the RecyclerView: the library sits in a
-   * vertical scroll view, so the carousel has no height to fill. Landscape
-   * caps on height so the selected cover and its title stay on screen.
+   * Sized to the room left on screen under the header, not the RecyclerView:
+   * the library sits in a vertical scroll view, so the carousel has no height
+   * to fill. The selected cover and its name then fit without scrolling the
+   * page, down to 4:3 handhelds and phones held sideways.
    */
   private fun sizeCarouselItems() {
     val adapter = carouselAdapter ?: return
     val rvWidth = gamesCarousel.width
     if (rvWidth <= 0) return
     val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val screenHeight = resources.displayMetrics.heightPixels
-    val coverHeightCap = screenHeight * (if (landscape) 0.55f else 0.42f)
-    val widthFromHeight = (coverHeightCap * 2f / 3f).toInt()
+    val titleBlock = if (showCoverTitles) dp(70) else dp(14)
+    val available = carouselAvailableHeight()
+    /* The row is the item grown by CAROUSEL_CENTER_SCALE, plus 8dp above and below. */
+    val itemHeight = ((available - dp(16)) / CAROUSEL_CENTER_SCALE).toInt()
+    val widthFromHeight = ((itemHeight - titleBlock) * 2 / 3) + dp(12)
     val widthFromWidth = (rvWidth * (if (landscape) 0.30f else 0.55f)).toInt()
-    val itemWidth = maxOf(dp(120), minOf(widthFromHeight, widthFromWidth))
+    val itemWidth = maxOf(dp(96), minOf(widthFromHeight, widthFromWidth))
     val sidePad = maxOf(0, (rvWidth - itemWidth) / 2)
     /* Room for the centered cover to grow past its slot without clipping. */
-    val itemHeightEstimate = itemWidth * 3 / 2 + dp(64)
+    val itemHeightEstimate = (itemWidth - dp(12)) * 3 / 2 + titleBlock
     val vertPad = dp(8) + (itemHeightEstimate * (CAROUSEL_CENTER_SCALE - 1f) / 2f).toInt()
-    gamesCarousel.setPadding(sidePad, vertPad, sidePad, vertPad)
-    if (itemWidth != adapter.itemWidthPx) {
+    if (gamesCarousel.paddingLeft != sidePad || gamesCarousel.paddingTop != vertPad) {
+      gamesCarousel.setPadding(sidePad, vertPad, sidePad, vertPad)
+    }
+    val resized = itemWidth != adapter.itemWidthPx
+    if (resized) {
       adapter.itemWidthPx = itemWidth
       if (gamesCarousel.adapter === adapter) adapter.notifyDataSetChanged()
     }
-    if (gamesCarousel.adapter !== adapter) gamesCarousel.adapter = adapter
-    scrollCarouselToRemembered()
+    if (gamesCarousel.adapter !== adapter) {
+      gamesCarousel.adapter = adapter
+      scrollCarouselToRemembered()
+    } else if (resized) {
+      scrollCarouselToRemembered()
+    }
+  }
+
+  /* From the carousel's top to the bottom of the visible page, less the card's bottom padding. */
+  private fun carouselAvailableHeight(): Int {
+    val viewport = libraryScroll.height - libraryScroll.paddingTop - libraryScroll.paddingBottom
+    if (viewport <= 0) return (resources.displayMetrics.heightPixels * 0.6f).toInt()
+    var top = 0
+    var view: View = gamesCarousel
+    while (view !== libraryScroll) {
+      top += view.top
+      view = view.parent as? View ?: break
+    }
+    top -= libraryScroll.paddingTop
+    val below = findViewById<View>(R.id.library_card_content).paddingBottom + dp(14)
+    return maxOf(dp(220), viewport - top - below)
+  }
+
+  /*
+   * A cover focused with a controller is scrolled to the middle of the page,
+   * so it is never left half off screen (the scroll view's own focus scroll
+   * moves only as far as the unscaled cover's edge).
+   */
+  private fun scrollIntoView(view: View) {
+    libraryScroll.post {
+      if (!view.isAttachedToWindow) return@post
+      var top = 0
+      var v: View = view
+      while (v !== libraryScroll) {
+        top += v.top
+        v = v.parent as? View ?: return@post
+      }
+      val viewport = libraryScroll.height - libraryScroll.paddingTop - libraryScroll.paddingBottom
+      val target = if (view.height >= viewport) {
+        top - libraryScroll.paddingTop - dp(8)
+      } else {
+        top + view.height / 2 - libraryScroll.paddingTop - viewport / 2
+      }
+      libraryScroll.smoothScrollTo(0, maxOf(0, target))
+    }
   }
 
   private fun scrollCarouselToRemembered() {
@@ -1324,12 +1850,28 @@ class GameLibraryActivity : AppCompatActivity() {
 
   private fun resolveCoverGridColumns(): Int {
     val widthDp = resources.configuration.screenWidthDp
+    val heightDp = resources.configuration.screenHeightDp
     val suggested = (widthDp / 180).coerceIn(2, 4)
-    return if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+    var columns = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
       maxOf(3, suggested)
     } else {
       suggested
     }
+    /*
+     * More columns until a focused cover (grown by COVER_FOCUS_SCALE) and its
+     * name fit on screen: on a 4:3 handheld three columns made covers taller
+     * than the page.
+     */
+    if (heightDp > 0) {
+      val contentDp = widthDp - (if (compactLayout) 48 else 72)
+      val titleDp = if (showCoverTitles) 64 else 16
+      while (columns < 8) {
+        val cellDp = contentDp.toFloat() / columns
+        if ((cellDp - 12) * 1.5f * COVER_FOCUS_SCALE + titleDp <= heightDp - 48) break
+        columns++
+      }
+    }
+    return columns
   }
 
   private fun bindCoverArt(
@@ -1586,7 +2128,11 @@ class GameLibraryActivity : AppCompatActivity() {
         return
       }
       try {
-        val lines = assets.open("X1_Covers.txt").bufferedReader().use { it.readLines() }
+        /* The newest list Download covers again fetched, else the one in the app. */
+        val fetched = fetchedCoverListFile().takeIf { it.isFile && it.length() > 0L }
+        val lines = fetched?.readLines()
+          ?: assets.open("X1_Covers.txt").bufferedReader().use { it.readLines() }
+        coverFileNames.clear()
         val seenEntries = HashSet<String>()
         for (line in lines) {
           val fileName = line.trim()
@@ -1596,6 +2142,7 @@ class GameLibraryActivity : AppCompatActivity() {
           val gameName = fileName.removeSuffix(".png").trim()
           val encoded = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
           val url = coverRepoBaseUrl + encoded
+          coverFileNames.add(fileName)
 
           val exactKey = normalizeCoverKey(gameName)
           val strippedKey = stripTrailingRegion(exactKey)
@@ -1759,6 +2306,19 @@ class GameLibraryActivity : AppCompatActivity() {
     val maxTokenCount = maxOf(candidateTokens.size, entry.tokens.size)
     var score = (overlapCount * 70) / maxTokenCount
 
+    /*
+     * Every word of the cover's name is in the game's, the game's only adding
+     * words such as a publisher: "Nickelodeon The SpongeBob SquarePants
+     * Movie" is "SpongeBob SquarePants - The Movie". Not when the game has
+     * a number the cover lacks (a sequel).
+     */
+    if (entry.tokens.size >= 2 &&
+      candidateTokens.containsAll(entry.tokens) &&
+      entry.numericTokens.containsAll(candidateNumericTokens)
+    ) {
+      return minOf(95, 60 + entry.tokens.size * 5)
+    }
+
     if (candidateCollapsed.contains(entry.collapsed) || entry.collapsed.contains(candidateCollapsed)) {
       score += 20
     }
@@ -1905,9 +2465,10 @@ class GameLibraryActivity : AppCompatActivity() {
         setLoading(false, getString(R.string.library_loading_games))
         updateConvertButtonState()
         if (error == null) {
+          val done = getString(R.string.library_convert_success, outputName)
           Toast.makeText(
             this,
-            getString(R.string.library_convert_success, outputName),
+            if (ChdWriterNative.isAvailable()) "$done\n${getString(R.string.library_chd_hint_after_xiso)}" else done,
             Toast.LENGTH_LONG
           ).show()
           loadGames()
@@ -2006,6 +2567,219 @@ class GameLibraryActivity : AppCompatActivity() {
       }
       inputTemp.delete()
       outputTemp.delete()
+    }
+  }
+
+  /*
+   * CHD (CHDBOY's writer, ChdWriterNative). An XISO holds only the game, so
+   * its CHD is small; a full (Redump) ISO also carries the video partition
+   * and the game partition's filler, which is random data that does not
+   * compress, so its CHD comes out nearly the ISO's size. Those are offered
+   * it only behind a warning that points at XISO first.
+   */
+  private fun canCompressToChd(game: GameEntry): Boolean {
+    return ChdWriterNative.isAvailable() &&
+      (game.discImageFormat == DiscImageFormat.XISO || game.discImageFormat == DiscImageFormat.REGULAR_ISO)
+  }
+
+  private fun buildChdFileName(sourceName: String): String {
+    val lower = sourceName.lowercase(Locale.ROOT)
+    val stem = if (lower.endsWith(".iso")) sourceName.dropLast(4) else sourceName.substringBeforeLast('.')
+    return "$stem.chd"
+  }
+
+  private fun confirmChdConversion(game: GameEntry) {
+    if (isConvertingIso) {
+      Toast.makeText(this, getString(R.string.library_convert_busy), Toast.LENGTH_SHORT).show()
+      return
+    }
+    if (game.discImageFormat == DiscImageFormat.REGULAR_ISO) {
+      val builder = MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+        .setTitle(R.string.library_chd_full_iso_title)
+        .setMessage(R.string.library_chd_full_iso_message)
+        .setNeutralButton(R.string.library_chd_anyway) { _, _ -> confirmChdOutput(game) }
+        .setNegativeButton(android.R.string.cancel, null)
+      if (XisoConverterNative.isAvailable()) {
+        builder.setPositiveButton(R.string.library_chd_xiso_first) { _, _ -> confirmIsoConversion(game) }
+      }
+      builder.show()
+      return
+    }
+    confirmChdOutput(game)
+  }
+
+  private fun confirmChdOutput(game: GameEntry) {
+    val folderUri = gamesFolderUri
+    if (folderUri == null) {
+      Toast.makeText(this, getString(R.string.library_no_folder), Toast.LENGTH_SHORT).show()
+      return
+    }
+    if (!hasPersistedWritePermission(folderUri)) {
+      Toast.makeText(this, getString(R.string.library_convert_write_permission), Toast.LENGTH_LONG).show()
+      pickGamesFolder.launch(folderUri)
+      return
+    }
+    val root = DocumentFile.fromTreeUri(this, folderUri)
+    val parent = root?.let { resolveParentDirectory(it, game.relativePath) }
+    if (parent == null) {
+      Toast.makeText(this, getString(R.string.library_convert_resolve_failed), Toast.LENGTH_LONG).show()
+      return
+    }
+    val sourceName = game.relativePath.substringAfterLast('/')
+    val outputName = buildChdFileName(sourceName)
+    val existing = parent.findFile(outputName)
+    if (existing != null && existing.isDirectory) {
+      Toast.makeText(this, getString(R.string.library_convert_create_output_failed), Toast.LENGTH_LONG).show()
+      return
+    }
+
+    val dp = resources.displayMetrics.density
+    val deleteBox = com.google.android.material.checkbox.MaterialCheckBox(this).apply {
+      text = getString(R.string.library_chd_delete_source, sourceName)
+    }
+    val body = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding((24 * dp).toInt(), (8 * dp).toInt(), (24 * dp).toInt(), 0)
+      addView(TextView(this@GameLibraryActivity).apply {
+        text = getString(R.string.library_chd_confirm_message, outputName)
+      })
+      addView(deleteBox)
+    }
+    MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(R.string.library_chd_confirm_title)
+      .setView(body)
+      .setPositiveButton(R.string.library_chd_action) { _, _ ->
+        val deleteSource = deleteBox.isChecked
+        if (existing != null) {
+          MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+            .setTitle(R.string.library_convert_overwrite_title)
+            .setMessage(getString(R.string.library_convert_overwrite_message, outputName))
+            .setPositiveButton(R.string.library_chd_action) { _, _ ->
+              startChdConversion(game, outputName, overwrite = true, deleteSource = deleteSource)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+        } else {
+          startChdConversion(game, outputName, overwrite = false, deleteSource = deleteSource)
+        }
+      }
+      .setNegativeButton(android.R.string.cancel, null)
+      .show()
+  }
+
+  private fun startChdConversion(game: GameEntry, outputName: String, overwrite: Boolean, deleteSource: Boolean) {
+    if (isConvertingIso) {
+      Toast.makeText(this, getString(R.string.library_convert_busy), Toast.LENGTH_SHORT).show()
+      return
+    }
+    isConvertingIso = true
+    updateConvertButtonState()
+    /* A 7 GB image takes minutes: the screen staying on keeps it going. */
+    window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    convertProgressBar.progress = 0
+    convertProgressBar.visibility = View.VISIBLE
+    loadingText.text = getString(R.string.library_chd_progress, game.title, 0)
+    loadingText.visibility = View.VISIBLE
+    loadingText.setOnClickListener {
+      MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+        .setTitle(R.string.library_chd_stop_title)
+        .setPositiveButton(R.string.library_chd_stop_action) { _, _ -> ChdWriterNative.cancel() }
+        .setNegativeButton(android.R.string.cancel, null)
+        .show()
+    }
+
+    Thread {
+      var outputBytes = 0L
+      val error = runCatching {
+        writeChdInFolder(game, outputName, overwrite, deleteSource) { done, total ->
+          val percent = if (total > 0) ((done * 100) / total).toInt() else 0
+          runOnUiThread {
+            convertProgressBar.progress = percent
+            loadingText.text = getString(R.string.library_chd_progress, game.title, percent)
+          }
+        }.also { outputBytes = it.second }.first
+      }.getOrElse { it.message ?: it.javaClass.simpleName }
+      runOnUiThread {
+        isConvertingIso = false
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        loadingText.setOnClickListener(null)
+        loadingText.isClickable = false
+        convertProgressBar.visibility = View.GONE
+        convertProgressBar.progress = 0
+        setLoading(false, getString(R.string.library_loading_games))
+        updateConvertButtonState()
+        when {
+          error == null -> {
+            val percent = if (game.sizeBytes > 0) ((outputBytes * 100) / game.sizeBytes).toInt() else 0
+            Toast.makeText(
+              this,
+              getString(R.string.library_chd_success, outputName, formatSize(outputBytes), percent),
+              Toast.LENGTH_LONG
+            ).show()
+            loadGames()
+          }
+          error == ChdWriterNative.CANCELLED ->
+            Toast.makeText(this, getString(R.string.library_chd_cancelled), Toast.LENGTH_SHORT).show()
+          else ->
+            Toast.makeText(this, getString(R.string.library_convert_failed, error), Toast.LENGTH_LONG).show()
+        }
+      }
+    }.start()
+  }
+
+  /* Returns (error or null, the CHD's size). Runs off the main thread. */
+  private fun writeChdInFolder(
+    game: GameEntry,
+    outputName: String,
+    overwrite: Boolean,
+    deleteSource: Boolean,
+    onProgress: (Long, Long) -> Unit,
+  ): Pair<String?, Long> {
+    val folderUri = gamesFolderUri ?: return getString(R.string.library_no_folder) to 0L
+    val root = DocumentFile.fromTreeUri(this, folderUri)
+      ?: return getString(R.string.library_convert_resolve_failed) to 0L
+    val parent = resolveParentDirectory(root, game.relativePath)
+      ?: return getString(R.string.library_convert_resolve_failed) to 0L
+
+    val existing = parent.findFile(outputName)
+    if (existing != null) {
+      if (!overwrite) {
+        return getString(R.string.library_convert_overwrite_message, outputName) to 0L
+      }
+      if (!existing.delete()) {
+        return getString(R.string.library_convert_create_output_failed) to 0L
+      }
+    }
+    val outputDoc = parent.createFile("application/octet-stream", outputName)
+      ?: return getString(R.string.library_convert_create_output_failed) to 0L
+
+    var success = false
+    try {
+      val source = contentResolver.openFileDescriptor(game.uri, "r")
+        ?: return getString(R.string.library_chd_open_failed) to 0L
+      val destination = runCatching { contentResolver.openFileDescriptor(outputDoc.uri, "rw") }.getOrNull()
+      if (destination == null) {
+        source.close()
+        return getString(R.string.library_convert_create_output_failed) to 0L
+      }
+      val error = ChdWriterNative.convert(source, destination, game.title) { done, total -> onProgress(done, total) }
+      if (error != null) {
+        return error to 0L
+      }
+      success = true
+      val size = outputDoc.length()
+      if (deleteSource) {
+        val sourceName = game.relativePath.substringAfterLast('/')
+        val sourceDoc = parent.findFile(sourceName)
+        if (sourceDoc != null && sourceDoc.isFile && sourceDoc.uri != outputDoc.uri) {
+          runCatching { sourceDoc.delete() }
+        }
+      }
+      return null to size
+    } finally {
+      if (!success) {
+        runCatching { outputDoc.delete() }
+      }
     }
   }
 
@@ -2129,6 +2903,25 @@ class GameLibraryActivity : AppCompatActivity() {
   }
 
   private fun startGame(game: GameEntry, dvdUri: String?, dvdPath: String?, chihiroDir: File? = null) {
+    // Cloud saves: the cloud's newer saves for this game first, within a few seconds, and
+    // no background sync left writing to the HDD.
+    if (CloudSaves.needsLaunchCheck(this)) {
+      val title = game.titleId.takeIf { it != 0L }?.let(::cloudTitle)
+      if (title != null && CloudSaves.isEnabled(this, title)) {
+        Toast.makeText(this, R.string.cloud_saves_checking, Toast.LENGTH_SHORT).show()
+      }
+      Thread {
+        CloudSaves.beforeLaunch(this, title)
+        runOnUiThread { if (!isFinishing && !isDestroyed) startGameNow(game, dvdUri, dvdPath, chihiroDir) }
+      }.start()
+      return
+    }
+    startGameNow(game, dvdUri, dvdPath, chihiroDir)
+  }
+
+  private fun cloudTitle(id: Long) = String.format(java.util.Locale.ROOT, "%08x", id)
+
+  private fun startGameNow(game: GameEntry, dvdUri: String?, dvdPath: String?, chihiroDir: File?) {
     // MainActivity runs in :xemu, so the disc selection must be flushed before
     // the other process reads SharedPreferences during startup.
     val launchEditor = prefs.edit()
@@ -2150,7 +2943,57 @@ class GameLibraryActivity : AppCompatActivity() {
     // The game's core (its per-game override, else the global choice). The
     // hakuX core reads its disc from the intent, a local path as a file:// URI.
     val hakuxDisc = HakuxLaunch.discUri(dvdUri, dvdPath)
-    if (hakuxDisc != null && HakuxLaunch.selectedCore(this) == HakuxLaunch.CORE_HAKUX) {
+    val hakux = hakuxDisc != null && HakuxLaunch.selectedCore(this) == HakuxLaunch.CORE_HAKUX
+
+    // Auto-save on exit: where the player left off last time, offered first.
+    val hakuxKey = if (chihiroDir != null) HakuxLaunch.CHIHIRO_STATE_KEY + chihiroDir.absolutePath else hakuxDisc
+    val auto = when {
+      hakux -> hakuxKey?.let { AutoSave.hakux(this, it) }
+      else -> AutoSave.xemuDiscKey(dvdUri, dvdPath)?.let { AutoSave.xemu(this, it) }
+    }
+    if (auto == null) {
+      startGameCore(dvdUri, dvdPath, chihiroDir, hakuxDisc, hakux, resume = null)
+      return
+    }
+    val resume = if (hakux) {
+      com.izzy2lost.x1box.hakux.HakuxStateStore(this, hakuxKey!!).state(AutoSave.HAKUX_SLOT).absolutePath
+    } else {
+      AutoSave.XEMU_SNAPSHOT
+    }
+    showContinueDialog(game.title, auto,
+      onContinue = { startGameCore(dvdUri, dvdPath, chihiroDir, hakuxDisc, hakux, resume) },
+      onFresh = { startGameCore(dvdUri, dvdPath, chihiroDir, hakuxDisc, hakux, resume = null) },
+    )
+  }
+
+  /** "Pick up where you left off?" with the auto-save's frame and age (AutoSave). */
+  private fun showContinueDialog(title: String, auto: AutoSave.Found, onContinue: () -> Unit, onFresh: () -> Unit) {
+    val content = layoutInflater.inflate(R.layout.dialog_continue, null, false)
+    val thumb = content.findViewById<ImageView>(R.id.continue_thumbnail)
+    val bitmap = auto.thumbnail()
+    if (bitmap != null) thumb.setImageBitmap(bitmap) else thumb.visibility = View.GONE
+    val ago = android.text.format.DateUtils.getRelativeTimeSpanString(
+      auto.savedAt, System.currentTimeMillis(), android.text.format.DateUtils.MINUTE_IN_MILLIS,
+    )
+    content.findViewById<TextView>(R.id.continue_when).text = getString(R.string.auto_save_saved_ago, ago)
+    MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(title)
+      .setView(content)
+      .setPositiveButton(R.string.auto_save_continue) { _, _ -> onContinue() }
+      .setNegativeButton(R.string.auto_save_start_fresh) { _, _ -> onFresh() }
+      .show()
+      // a controller's A picks Continue straight away
+      .getButton(android.content.DialogInterface.BUTTON_POSITIVE)?.requestFocus()
+  }
+
+  /**
+   * The game in its core; [resume] is the auto-save to start into (a hakuX state's path,
+   * or xemu's snapshot name), null to boot fresh.
+   */
+  private fun startGameCore(
+    dvdUri: String?, dvdPath: String?, chihiroDir: File?, hakuxDisc: String?, hakux: Boolean, resume: String?,
+  ) {
+    if (hakux && hakuxDisc != null) {
       // One hard disk for both cores: the image's saves go to the hakuX core's
       // folder first (HakuxHddSync), and come back when it returns.
       HakuxHddSync.async({ HakuxHddSync.exportBeforeRun(this) }) { ok ->
@@ -2159,8 +3002,8 @@ class GameLibraryActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.hakux_sync_failed, Toast.LENGTH_LONG).show()
           }
           if (chihiroDir == null) {
-            HakuxLaunch.launch(this, hakuxDisc)
-          } else if (!HakuxLaunch.launchChihiro(this, chihiroDir)) {
+            HakuxLaunch.launch(this, hakuxDisc, resume)
+          } else if (!HakuxLaunch.launchChihiro(this, chihiroDir, resume)) {
             Toast.makeText(this, getString(R.string.chihiro_unpack_failed, "no .xbe"), Toast.LENGTH_LONG).show()
           }
         }
@@ -2179,24 +3022,27 @@ class GameLibraryActivity : AppCompatActivity() {
       return
     }
 
+    val resumeXemu = resume != null
     // A Chihiro game (its unpacked folder) boots the Chihiro BIOS in xemu.
     if (dvdPath != null && File(dvdPath, "boot.id").isFile) {
-      withChihiroFiles { launchXemu() }
+      withChihiroFiles { launchXemu(resumeXemu) }
       return
     }
-    launchXemu()
+    launchXemu(resumeXemu)
   }
 
   /** MainActivity (:xemu) on the disc in prefs, a hakuX run's saves back in the image first. */
-  private fun launchXemu() {
+  private fun launchXemu(resumeAutoSave: Boolean = false) {
+    val intent = Intent(this, MainActivity::class.java)
+    if (resumeAutoSave) intent.putExtra(MainActivity.EXTRA_AUTO_LOAD_SNAPSHOT_SLOT, AutoSave.XEMU_SLOT)
     if (HakuxHddSync.pending(this)) {
       // a hakuX run's saves go back into the image before xemu opens it
       HakuxHddSync.async({ HakuxHddSync.importAfterRun(this) }) {
-        runOnUiThread { EmulationProcessHandoff.launch(this, Intent(this, MainActivity::class.java)) }
+        runOnUiThread { EmulationProcessHandoff.launch(this, intent) }
       }
       return
     }
-    EmulationProcessHandoff.launch(this, Intent(this, MainActivity::class.java))
+    EmulationProcessHandoff.launch(this, intent)
   }
 
   /** The library strips the extension from the title, so use the file name. */
@@ -2286,14 +3132,31 @@ class GameLibraryActivity : AppCompatActivity() {
         if (!child.isFile) {
           continue
         }
-        val sizeBytes = child.length()
+        /* A split image is listed once, by its first part, with every part's size */
+        if (DiscParts.isLaterPart(name)) {
+          continue
+        }
+        val laterParts = if (DiscParts.splitIndex(name) == 1) {
+          val byName = files.associateBy { it.name?.lowercase(Locale.ROOT) }
+          DiscParts.laterPartNames(name).map { byName[it.lowercase(Locale.ROOT)] }
+            .takeWhile { it != null }.filterNotNull()
+        } else {
+          emptyList()
+        }
+        val sizeBytes = child.length() + laterParts.sumOf { it.length() }
         if (!isSupportedGame(name, sizeBytes)) {
           continue
         }
-        val discImageFormat = resolveDiscImageFormat(child.uri, name, sizeBytes, seenDiscFormatKeys)
+        val discImageFormat = if (laterParts.isNotEmpty()) {
+          DiscImageFormat.SPLIT
+        } else {
+          resolveDiscImageFormat(child.uri, name, sizeBytes, seenDiscFormatKeys)
+        }
         val xbe = if (discImageFormat == DiscImageFormat.XISO ||
           discImageFormat == DiscImageFormat.REGULAR_ISO ||
-          discImageFormat == DiscImageFormat.CHD
+          discImageFormat == DiscImageFormat.CHD ||
+          discImageFormat == DiscImageFormat.COMPRESSED ||
+          discImageFormat == DiscImageFormat.SPLIT
         ) {
           xbeMetadataCache.get(child.uri, sizeBytes, seenXbeKeys)
         } else {
@@ -2308,6 +3171,7 @@ class GameLibraryActivity : AppCompatActivity() {
             discImageFormat = discImageFormat,
             xbeTitle = xbe?.titleName?.ifBlank { null },
             xbeIcon = xbe?.icon,
+            titleId = xbe?.titleId ?: 0,
           )
         )
       }
@@ -2420,6 +3284,9 @@ class GameLibraryActivity : AppCompatActivity() {
     if (ChdNative.isChdName(lower)) {
       return DiscImageFormat.CHD
     }
+    if (lower.endsWith(".cci") || lower.endsWith(".cso") || lower.endsWith(".zso")) {
+      return DiscImageFormat.COMPRESSED
+    }
     if (!isDiscImageFormatDetectable(lower)) {
       return DiscImageFormat.OTHER
     }
@@ -2530,7 +3397,8 @@ class GameLibraryActivity : AppCompatActivity() {
     return ext.isNotEmpty() && gameExts.contains(ext)
   }
 
-  private fun toGameTitle(fileName: String): String {
+  private fun toGameTitle(name: String): String {
+    val fileName = DiscParts.withoutPartNumber(name)
     val lower = fileName.lowercase(Locale.ROOT)
     val rawTitle = when {
       lower.endsWith(".xiso.iso") -> fileName.dropLast(".xiso.iso".length)
@@ -2743,20 +3611,19 @@ class GameLibraryActivity : AppCompatActivity() {
   }
 
   private fun showGameContextMenu(game: GameEntry) {
-    val hasCustomCover = getCustomCoverFile(game).exists()
     val actions = buildList {
       add(GameContextAction.PER_GAME_SETTINGS)
-      add(GameContextAction.SET_CUSTOM_COVER)
-      if (hasCustomCover) {
-        add(GameContextAction.REMOVE_CUSTOM_COVER)
+      add(GameContextAction.CHANGE_COVER)
+      if (canCompressToChd(game)) {
+        add(GameContextAction.COMPRESS_CHD)
       }
       add(GameContextAction.DELETE_GAME)
     }
     val options = actions.map { action ->
       when (action) {
         GameContextAction.PER_GAME_SETTINGS -> getString(R.string.library_per_game_settings_option)
-        GameContextAction.SET_CUSTOM_COVER -> getString(R.string.library_custom_cover_set_option)
-        GameContextAction.REMOVE_CUSTOM_COVER -> getString(R.string.library_custom_cover_remove_option)
+        GameContextAction.CHANGE_COVER -> getString(R.string.library_change_cover)
+        GameContextAction.COMPRESS_CHD -> getString(R.string.library_chd_option)
         GameContextAction.DELETE_GAME -> getString(R.string.library_delete_option)
       }
     }.toTypedArray()
@@ -2785,11 +3652,8 @@ class GameLibraryActivity : AppCompatActivity() {
                     .putExtra(PerGameSettingsActivity.EXTRA_GAME_RELATIVE_PATH, game.relativePath)
                 )
               }
-              GameContextAction.SET_CUSTOM_COVER -> {
-                pendingCustomCoverGame = game
-                pickCustomCover.launch("image/*")
-              }
-              GameContextAction.REMOVE_CUSTOM_COVER -> removeCustomCover(game)
+              GameContextAction.CHANGE_COVER -> showCoverOptions(game)
+              GameContextAction.COMPRESS_CHD -> confirmChdConversion(game)
               GameContextAction.DELETE_GAME -> confirmDeleteGame(game)
             }
           }

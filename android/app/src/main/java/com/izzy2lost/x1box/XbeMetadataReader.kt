@@ -3,6 +3,7 @@ package com.izzy2lost.x1box
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
@@ -34,11 +35,14 @@ object XbeMetadataReader {
      * derives each with the BIOS's certificate key (HakuxSaveResigner).
      */
     val saveKeys: Map<Long, ByteArray> = emptyMap(),
+    /** The XBE header's build time (+0x114): the built-in trainers name the builds they patch. */
+    val buildTime: Long = 0,
   ) {
     /** The disc release's key, title ID and version (4D530004.9), as hakuX keys mods and cheats. */
     val gameKey: String get() = String.format(java.util.Locale.ROOT, "%08X.%d", titleId, version)
   }
 
+  private const val XBE_BUILD_TIME = 0x114
   private const val SECTOR_SIZE = 2048L
   private const val VOLUME_DESCRIPTOR_OFFSET = 32L * SECTOR_SIZE
   private const val VOLUME_DESCRIPTOR_SIZE = 0x800
@@ -119,8 +123,22 @@ object XbeMetadataReader {
       context.contentResolver.openFileDescriptor(uri, "r")?.use { descriptor ->
         FileInputStream(descriptor.fileDescriptor).use { input ->
           val channel = input.channel
-          if (readAt(channel, 0, 8)?.let(ChdNative::isChd) == true) {
+          val head = readAt(channel, 0, 8)
+          val later = DiscParts.laterParts(context, uri)
+          if (head?.let(ChdNative::isChd) == true) {
             ChdNative.open(descriptor)?.use { chd -> block(chd::read) }
+          } else if (later.isNotEmpty() || head?.let(DiscImageNative::isCompressed) == true) {
+            /* CCI/CSO/ZSO, or a split image with its parts after this one */
+            val parts = ArrayList<ParcelFileDescriptor>()
+            try {
+              parts.add(descriptor)
+              for (part in later) {
+                parts.add(context.contentResolver.openFileDescriptor(part, "r") ?: return null)
+              }
+              DiscImageNative.open(parts)?.use { image -> block(image::read) }
+            } finally {
+              parts.drop(1).forEach { runCatching { it.close() } }
+            }
           } else {
             block { position, length -> readAt(channel, position, length) }
           }
@@ -262,7 +280,7 @@ object XbeMetadataReader {
         if (alt != 0L && alt !in saveKeys) saveKeys[alt] = key(certificate + CERTIFICATE_ALT_SIGNATURE_KEYS + i * 16)
       }
     }
-    return Metadata(titleId, name.toString().trim(), icon, version, saveKeys)
+    return Metadata(titleId, name.toString().trim(), icon, version, saveKeys, u32(headers, XBE_BUILD_TIME))
   }
 
   /*

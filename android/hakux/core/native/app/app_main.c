@@ -16,7 +16,8 @@
  *            "pads=<mask>" the players with a controller plugged in (hex,
  *            bit n player n + 1; default player 1) and "padinput=sdl" the
  *            legacy input (the first SDL gamepad as player 1); "mods=<file>"
- *            the run's mods and cheats (native/core/mods.h)
+ *            the run's mods and cheats (native/core/mods.h); "xcheat=<file>|<states>"
+ *            a built-in trainer and its options (native/core/xcheat.h), up to 8
  *
  * The core boots and runs on its own thread (FEX keeps per-thread state, so
  * boot and run share it). This thread owns the window: it hands the
@@ -29,6 +30,9 @@
 #include "native/core/core.h"
 #include "native/core/irq.h"
 #include "native/core/mods.h"
+#include "native/core/xcheat.h"
+#include "native/core/xdvdfs.h"
+#include "x1box_disc.h"
 #include "native/dev/dev.h"
 #include "native/dev/usb.h"
 #include "native/kernel/kernel.h"
@@ -297,6 +301,25 @@ EXPORT JNIEXPORT jstring JNICALL Java_com_izzy2lost_x1box_hakux_HakuxCoreActivit
         snprintf(out, sizeof(out), "%d", i);
     }
     return (*env)->NewStringUTF(env, out);
+}
+
+/* The Magic Patches (.JMP) the run's manifest named, whether each fits the
+ * disc (native/core/mods.h): "id TAB 1|0 TAB why" lines, empty before boot. */
+EXPORT JNIEXPORT jstring JNICALL Java_com_izzy2lost_x1box_hakux_HakuxCoreActivity_nativeJmpStatus(JNIEnv *env,
+                                                                                            jclass cls)
+{
+    char *t = strdup(nc_mods_jmp_status());
+    if (!t) {
+        return (*env)->NewStringUTF(env, "");
+    }
+    for (char *c = t; *c; c++) {
+        if ((unsigned char)*c >= 0x80) {
+            *c = '?';                   /* (NewStringUTF takes modified UTF-8) */
+        }
+    }
+    jstring s = (*env)->NewStringUTF(env, t);
+    free(t);
+    return s;
 }
 
 /* The rumble the title last sent to that player: left << 16 | right. */
@@ -601,11 +624,36 @@ static void make_hdd(const char *root)
 EXPORT int SDL_main(int argc, char *argv[])
 {
     if (argc < 3) {
-        nc_log("hakuX-app", "usage: <disc path | fd:N> <hdd folder>");
+        nc_log("hakuX-app", "usage: <disc path | fd:N[+M...]> <hdd folder>");
         return 1;
     }
     const char *disc = argv[1];
-    g_disc_fd = !strncmp(disc, "fd:", 3) ? atoi(disc + 3) : open(disc, O_RDONLY | O_CLOEXEC);
+    /* a split image's parts after the first: "fd:N+M+..." from the activity,
+     * or name.2.iso ... beside a path */
+    int later[NC_DISC_MAX_LATER];
+    unsigned nlater = 0;
+    if (!strncmp(disc, "fd:", 3)) {
+        char *p;
+        g_disc_fd = (int)strtol(disc + 3, &p, 10);
+        while (*p == '+' && nlater < NC_DISC_MAX_LATER) {
+            later[nlater++] = (int)strtol(p + 1, &p, 10);
+        }
+    } else {
+        g_disc_fd = open(disc, O_RDONLY | O_CLOEXEC);
+        char *paths[X1BOX_DISC_MAX_PARTS - 1];
+        const unsigned n = g_disc_fd >= 0 ? x1box_disc_later_part_paths(disc, paths) : 0;
+        for (unsigned i = 0; i < n; i++) {
+            const int fd = nlater < NC_DISC_MAX_LATER ? open(paths[i], O_RDONLY | O_CLOEXEC) : -1;
+            if (fd >= 0) {
+                later[nlater++] = fd;
+            }
+            free(paths[i]);
+        }
+    }
+    if (nlater) {
+        nc_log("hakuX-app", "disc: split image, %u more part(s)", nlater);
+        nc_disc_set_later_parts(later, nlater);
+    }
     if (g_disc_fd < 0) {
         /* the boot says so (NC_FATAL_DISC), and the activity goes back */
         nc_log("hakuX-app", "can't open the disc %s", disc);
@@ -671,6 +719,17 @@ EXPORT int SDL_main(int argc, char *argv[])
         if (!strncmp(argv[i], "loadstate=", 10)) {
             nc_core_set_loadstate(argv[i] + 10);       /* boot into a savestate (native/state) */
             nc_log("hakuX-app", "savestate %s", argv[i] + 10);
+        }
+        if (!strncmp(argv[i], "xcheat=", 7)) {
+            /* a built-in trainer and its options' states: <file>|<1s and 0s> (core/xcheat.h) */
+            char path[1024];
+            snprintf(path, sizeof(path), "%s", argv[i] + 7);
+            char *bar = strrchr(path, '|');
+            if (bar) {
+                *bar = 0;
+            }
+            nc_xcheat_set(path, bar ? bar + 1 : "");
+            nc_log("hakuX-app", "trainer %s", argv[i] + 7);
         }
         if (!strncmp(argv[i], "mods=", 5)) {
             nc_mods_set_manifest(argv[i] + 5);         /* read as the disc opens */
@@ -741,6 +800,12 @@ EXPORT int SDL_main(int argc, char *argv[])
             nc_kernel_set_console_keys(have_cert ? cert : NULL, have_hd ? hd : NULL);
             nc_log("hakuX-app", "console keys: certificate %s, HD %s", have_cert ? "xemu's" : "none",
                    have_hd ? "xemu's" : "this console's");
+        }
+        /* hrtf=0|1: the app's HRTF (3D audio) setting, for the APU's 3D voice filters
+         * (read when it starts, dev/apu/apu.c config_init). */
+        if (!strncmp(argv[i], "hrtf=", 5)) {
+            setenv("NC_APU_HRTF", argv[i][5] == '1' ? "1" : "0", 1);
+            nc_log("hakuX-app", "HRTF %s", argv[i][5] == '1' ? "on" : "off");
         }
         if (!strncmp(argv[i], "lang=", 5)) {
             nc_kernel_set_language(atoi(argv[i] + 5));

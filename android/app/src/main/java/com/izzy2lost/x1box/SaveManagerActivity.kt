@@ -1,6 +1,17 @@
 package com.izzy2lost.x1box
 
+import android.content.Intent
 import android.net.Uri
+import android.text.InputType
+import android.widget.EditText
+import com.google.android.material.materialswitch.MaterialSwitch
+import androidx.activity.result.IntentSenderRequest
+import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
+import com.izzy2lost.x1box.cloud.CloudSaves
+import com.izzy2lost.x1box.cloud.CloudStates
+import com.izzy2lost.x1box.cloud.GoogleDrive
 import android.os.Bundle
 import android.text.format.DateFormat
 import android.text.format.Formatter
@@ -47,6 +58,7 @@ class SaveManagerActivity : AppCompatActivity() {
   private lateinit var emptyText: TextView
   private lateinit var importButton: MaterialButton
   private lateinit var exportAllButton: MaterialButton
+  private lateinit var cloudButton: MaterialButton
   private val adapter = TitleAdapter()
 
   private var inventory: XboxSaveManager.Inventory? = null
@@ -66,6 +78,29 @@ class SaveManagerActivity : AppCompatActivity() {
       pendingExportSaves = arrayListOf()
     }
 
+  private val pickCloudFolder =
+    registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+      if (uri != null) {
+        runCatching {
+          contentResolver.takePersistableUriPermission(
+            uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+          CloudSaves.connectTree(this, uri)
+        }.onFailure { error ->
+          Toast.makeText(this, getString(R.string.cloud_saves_connect_failed, error.message ?: error.javaClass.simpleName),
+            Toast.LENGTH_LONG).show()
+        }
+        showCloudDialog()
+      }
+    }
+
+  private val driveSignIn =
+    registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+      if (result.resultCode != RESULT_OK) return@registerForActivityResult
+      runCatching { Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(result.data) }
+        .onSuccess(::finishDriveSignIn)
+        .onFailure(::driveSignInFailed)
+    }
+
   private val pickImportZip =
     registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
       if (uri != null) {
@@ -77,6 +112,7 @@ class SaveManagerActivity : AppCompatActivity() {
     super.onCreate(savedInstanceState)
     OrientationLocker(this).enable()
     setContentView(R.layout.activity_save_manager)
+    LibraryUi.applyTheme(this)
     EdgeToEdgeHelper.enable(this)
     EdgeToEdgeHelper.applySystemBarPadding(findViewById(R.id.save_manager_root))
 
@@ -91,6 +127,8 @@ class SaveManagerActivity : AppCompatActivity() {
     emptyText = findViewById(R.id.tv_save_manager_empty)
     importButton = findViewById(R.id.btn_save_manager_import)
     exportAllButton = findViewById(R.id.btn_save_manager_export_all)
+    cloudButton = findViewById(R.id.btn_save_manager_cloud)
+    cloudButton.setOnClickListener { showCloudDialog() }
 
     findViewById<RecyclerView>(R.id.recycler_save_titles).apply {
       layoutManager = LinearLayoutManager(this@SaveManagerActivity)
@@ -154,6 +192,7 @@ class SaveManagerActivity : AppCompatActivity() {
     busyBar.visibility = if (value) View.VISIBLE else View.INVISIBLE
     importButton.isEnabled = !value
     exportAllButton.isEnabled = !value
+    cloudButton.isEnabled = !value
   }
 
   private fun refresh() {
@@ -230,6 +269,8 @@ class SaveManagerActivity : AppCompatActivity() {
       list.addView(row)
     }
 
+    addCloudToggle(view, title)
+
     titleDialog?.dismiss()
     titleDialog = MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
       .setView(view)
@@ -259,6 +300,274 @@ class SaveManagerActivity : AppCompatActivity() {
       }
       show()
     }
+  }
+
+  // ---- cloud saves ----------------------------------------------------------------------
+
+  private fun addCloudToggle(view: View, title: XboxSaveManager.SaveTitle) {
+    if (!CloudSaves.isConnected(this)) return
+    val column = (view as ViewGroup).getChildAt(0) as? LinearLayout ?: return
+    val toggle = MaterialSwitch(this).apply {
+      text = getString(R.string.cloud_saves_game_toggle)
+      isChecked = CloudSaves.isEnabled(this@SaveManagerActivity, title.titleId)
+    }
+    val status = TextView(this).apply {
+      setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodySmall)
+      CloudSaves.lastStatus(this@SaveManagerActivity, title.titleId)?.let {
+        text = getString(R.string.cloud_saves_game_status, outcomeText(it))
+      }
+    }
+    column.addView(toggle, 1)
+    column.addView(status, 2)
+    toggle.setOnCheckedChangeListener { _, on ->
+      CloudSaves.setEnabled(this, title.titleId, on)
+      if (on) {
+        titleDialog?.dismiss()
+        syncTitles(listOf(title.titleId), names = mapOf(title.titleId to title.name))
+      }
+    }
+  }
+
+  private fun outcomeText(outcome: CloudSaves.Outcome): String = getString(
+    when (outcome) {
+      CloudSaves.Outcome.UP_TO_DATE -> R.string.cloud_saves_outcome_up_to_date
+      CloudSaves.Outcome.UPLOADED -> R.string.cloud_saves_outcome_uploaded
+      CloudSaves.Outcome.DOWNLOADED -> R.string.cloud_saves_outcome_downloaded
+      CloudSaves.Outcome.CONFLICT -> R.string.cloud_saves_outcome_conflict
+      CloudSaves.Outcome.NO_SAVES -> R.string.cloud_saves_outcome_no_saves
+      CloudSaves.Outcome.BUSY -> R.string.cloud_saves_outcome_busy
+      CloudSaves.Outcome.NOT_CONNECTED -> R.string.cloud_saves_outcome_not_connected
+    },
+  )
+
+  private fun showCloudDialog() {
+    val where = CloudSaves.describe(this)
+    val builder = MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(R.string.cloud_saves_title)
+    if (where == null) {
+      builder.setMessage(R.string.cloud_saves_not_connected)
+        .setPositiveButton(R.string.cloud_saves_connect_ellipsis) { _, _ -> showCloudChoices() }
+        .setNegativeButton(R.string.save_manager_close, null)
+    } else {
+      builder.setView(cloudStatesView(where))
+        .setPositiveButton(R.string.cloud_saves_sync_all) { _, _ ->
+          val names = inventory?.titles.orEmpty().associate { it.titleId.lowercase(Locale.ROOT) to it.name }
+          syncTitles(CloudSaves.enabledTitles(this).toList(), names)
+        }
+        .setNeutralButton(R.string.cloud_saves_disconnect) { _, _ -> CloudSaves.disconnect(this) }
+        .setNegativeButton(R.string.save_manager_close, null)
+    }
+    builder.show()
+  }
+
+  private fun showCloudChoices() {
+    val choices = arrayOf(
+      getString(R.string.cloud_saves_google_drive),
+      getString(R.string.cloud_saves_pick_folder),
+      getString(R.string.cloud_saves_webdav),
+    )
+    MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(R.string.cloud_saves_title)
+      .setItems(choices) { _, which ->
+        when (which) {
+          0 -> startDriveSignIn()
+          1 -> pickCloudFolder.launch(null)
+          else -> showWebDavDialog()
+        }
+      }
+      .setNegativeButton(android.R.string.cancel, null)
+      .show()
+  }
+
+  /* Google's account picker and consent screen, then a token for the drive.file scope. */
+  private fun startDriveSignIn() {
+    Identity.getAuthorizationClient(this).authorize(GoogleDrive.request(null))
+      .addOnSuccessListener { result ->
+        val pending = result.pendingIntent
+        if (result.hasResolution() && pending != null) {
+          driveSignIn.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+        } else {
+          finishDriveSignIn(result)
+        }
+      }
+      .addOnFailureListener(::driveSignInFailed)
+  }
+
+  private fun finishDriveSignIn(result: AuthorizationResult) {
+    val token = result.accessToken ?: return driveSignInFailed(IllegalStateException("no access token"))
+    runBusy(
+      work = { CloudSaves.connectDrive(this, token) },
+      done = { r -> r.onSuccess { showCloudDialog() }.onFailure(::driveSignInFailed) },
+    )
+  }
+
+  private fun driveSignInFailed(error: Throwable) {
+    val message = if ((error as? ApiException)?.statusCode == GoogleDrive.DEVELOPER_ERROR) {
+      getString(R.string.cloud_saves_drive_not_set_up)
+    } else {
+      getString(R.string.cloud_saves_connect_failed, error.message ?: error.javaClass.simpleName)
+    }
+    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+  }
+
+  private fun showWebDavDialog() {
+    val pad = (20 * resources.displayMetrics.density).toInt()
+    fun field(hint: Int, type: Int) = EditText(this).apply { setHint(hint); inputType = type; isSingleLine = true }
+    val url = field(R.string.cloud_saves_webdav_url, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+    val user = field(R.string.cloud_saves_webdav_user, InputType.TYPE_CLASS_TEXT)
+    val password = field(R.string.cloud_saves_webdav_password,
+      InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+    val form = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding(pad, pad / 2, pad, 0)
+      addView(url)
+      addView(user)
+      addView(password)
+    }
+    MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(R.string.cloud_saves_webdav)
+      .setView(form)
+      .setPositiveButton(R.string.cloud_saves_connect) { _, _ ->
+        val u = url.text.toString()
+        val n = user.text.toString()
+        val p = password.text.toString()
+        runBusy(
+          work = { CloudSaves.connectWebDav(this, u, n, p) },
+          done = { result ->
+            result.onSuccess { showCloudDialog() }.onFailure { error ->
+              Toast.makeText(this, getString(R.string.cloud_saves_connect_failed,
+                error.message ?: error.javaClass.simpleName), Toast.LENGTH_LONG).show()
+            }
+          },
+        )
+      }
+      .setNegativeButton(android.R.string.cancel, null)
+      .show()
+  }
+
+  /*
+   * The connected dialog's body: where the saves go, then hakuX's savestates (CloudStates):
+   * their automatic sync, and Back up / Restore now.
+   */
+  private fun cloudStatesView(where: String): View {
+    val dp = resources.displayMetrics.density
+    fun px(v: Int) = (v * dp).toInt()
+    lateinit var dialogView: LinearLayout
+    dialogView = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding(px(24), px(12), px(24), 0)
+      addView(TextView(context).apply {
+        text = getString(R.string.cloud_saves_connected, where)
+        setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium)
+      })
+      addView(TextView(context).apply {
+        text = getString(R.string.cloud_states_header)
+        setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleSmall)
+        setPadding(0, px(20), 0, px(4))
+      })
+      addView(TextView(context).apply {
+        text = getString(R.string.cloud_states_help)
+        setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodySmall)
+      })
+      addView(MaterialSwitch(context).apply {
+        text = getString(R.string.cloud_states_auto)
+        isChecked = CloudStates.isAuto(this@SaveManagerActivity)
+        setOnCheckedChangeListener { _, on -> CloudStates.setAuto(this@SaveManagerActivity, on) }
+      })
+      val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+      fun button(label: Int, upload: Boolean) = MaterialButton(
+        context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle,
+      ).apply {
+        text = getString(label)
+        setOnClickListener { syncStates(upload) }
+      }
+      row.addView(button(R.string.cloud_states_backup, true),
+        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = px(4) })
+      row.addView(button(R.string.cloud_states_restore, false),
+        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = px(4) })
+      addView(row)
+    }
+    return dialogView
+  }
+
+  /** Back up (this device's newer states up) or Restore (the cloud's newer states down). */
+  private fun syncStates(upload: Boolean) {
+    Toast.makeText(this, if (upload) R.string.cloud_states_backing_up else R.string.cloud_states_restoring,
+      Toast.LENGTH_SHORT).show()
+    runBusy(
+      work = { CloudStates.sync(this, upload = upload, download = !upload) },
+      done = { result ->
+        val r = result.getOrNull()
+        val msg = when {
+          r == null -> getString(R.string.cloud_saves_sync_failed, result.exceptionOrNull()?.message ?: "?")
+          r.error != null -> getString(R.string.cloud_saves_sync_failed, r.error)
+          upload -> resources.getQuantityString(R.plurals.cloud_states_uploaded, r.uploaded, r.uploaded)
+          else -> resources.getQuantityString(R.plurals.cloud_states_downloaded, r.downloaded, r.downloaded) +
+            if (r.unknownGames > 0) "\n" + getString(R.string.cloud_states_unknown_games) else ""
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+      },
+    )
+  }
+
+  /** Syncs [titleIds] now; conflicts are then asked about one at a time. */
+  private fun syncTitles(titleIds: List<String>, names: Map<String, String>) {
+    if (titleIds.isEmpty()) return
+    runBusy(
+      work = {
+        titleIds.map { id ->
+          id to runCatching { CloudSaves.sync(this, id) }
+        }
+      },
+      done = { result ->
+        val results = result.getOrElse { emptyList() }
+        val failure = results.firstNotNullOfOrNull { it.second.exceptionOrNull() }
+        if (failure != null) {
+          Toast.makeText(this, getString(R.string.cloud_saves_sync_failed,
+            failure.message ?: failure.javaClass.simpleName), Toast.LENGTH_LONG).show()
+        } else {
+          val synced = results.count { it.second.getOrNull()?.outcome != CloudSaves.Outcome.BUSY }
+          Toast.makeText(this, getString(R.string.cloud_saves_sync_done, synced), Toast.LENGTH_SHORT).show()
+        }
+        val conflicts = results.mapNotNull { (id, r) ->
+          r.getOrNull()?.takeIf { it.outcome == CloudSaves.Outcome.CONFLICT }?.let { id to it }
+        }
+        askConflicts(conflicts, names)
+        if (results.any { it.second.getOrNull()?.outcome == CloudSaves.Outcome.DOWNLOADED }) {
+          refresh()
+        }
+      },
+    )
+  }
+
+  private fun askConflicts(conflicts: List<Pair<String, CloudSaves.Result>>, names: Map<String, String>) {
+    val (id, result) = conflicts.firstOrNull() ?: return
+    val rest = conflicts.drop(1)
+    val choices = result.choices
+    val labels = choices.map { v ->
+      getString(R.string.cloud_saves_conflict_item, v.device.ifEmpty { "?" }, formatDate(v.time) ?: "",
+        if (v.state == result.local) getString(R.string.cloud_saves_conflict_this_device) else "")
+    }.toTypedArray()
+    var picked = 0
+    MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_Xemu_RoundedDialog)
+      .setTitle(getString(R.string.cloud_saves_conflict_title) + " — " + (names[id] ?: id.uppercase(Locale.ROOT)))
+      .setSingleChoiceItems(labels, 0) { _, which -> picked = which }
+      .setPositiveButton(R.string.cloud_saves_keep) { _, _ ->
+        val choice = choices[picked]
+        runBusy(
+          work = { CloudSaves.choose(this, id, choice) },
+          done = { r ->
+            r.onFailure { error ->
+              Toast.makeText(this, getString(R.string.cloud_saves_sync_failed,
+                error.message ?: error.javaClass.simpleName), Toast.LENGTH_LONG).show()
+            }
+            refresh()
+            askConflicts(rest, names)
+          },
+        )
+      }
+      .setNegativeButton(android.R.string.cancel) { _, _ -> askConflicts(rest, names) }
+      .show()
   }
 
   private fun requestExport(suggestedName: String, titleIds: List<String>, savePaths: List<String>) {
